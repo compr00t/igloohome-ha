@@ -32,6 +32,13 @@ async def async_unload_entry(hass: HomeAssistant, entry: IgloohomeConfigEntry) -
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
 
+async def async_remove_entry(hass: HomeAssistant, entry: IgloohomeConfigEntry) -> None:
+    """Clean up registered mobile app session when entry is deleted."""
+    coordinator = getattr(entry, "runtime_data", None)
+    if coordinator is not None:
+        await coordinator.client.async_delete_app_session()
+
+
 async def _async_update_listener(hass: HomeAssistant, entry: IgloohomeConfigEntry) -> None:
     """Reload the config entry only when user options changed (not on token refresh)."""
     coordinator = getattr(entry, "runtime_data", None)

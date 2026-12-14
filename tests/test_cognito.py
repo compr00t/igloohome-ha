@@ -1,4 +1,4 @@
-"""Unit tests for AWS Cognito SRP6a, password auth, MFA, and token refresh."""
+"""Unit tests for AWS Cognito mobile password auth, IG-V2 RSA signing, SRP6a, MFA, and refresh."""
 
 from __future__ import annotations
 
@@ -17,6 +17,8 @@ install_stubs_if_needed()
 
 from custom_components.igloohome_app.cognito import (  # noqa: E402
     _INFO_BITS,
+    _RSA_EXPONENT,
+    _SHA512_DIGEST_INFO_PREFIX,
     _SRP_G,
     _SRP_K,
     _SRP_N,
@@ -27,8 +29,13 @@ from custom_components.igloohome_app.cognito import (  # noqa: E402
     IgloohomeMfaRequired,
     _int_to_cognito_bytes,
     _sha256,
+    build_igloohome_signed_headers,
     decode_jwt_payload,
+    generate_igloohome_signing_key,
 )
+from custom_components.igloohome_app.const import COGNITO_MOBILE_CLIENT_ID  # noqa: E402
+
+SRP_CLIENT_ID = "6nctc2jp72cgt71l3ubm6qqflo"
 
 
 def _make_jwt(payload: dict[str, Any]) -> str:
@@ -53,7 +60,7 @@ class _FakeHttpResponse:
 
 
 class _FakeCognitoSession:
-    """Simulates AWS Cognito JSON-RPC endpoints including real SRP6a verification."""
+    """Simulates AWS Cognito JSON-RPC endpoints for both mobile and SRP clients."""
 
     def __init__(
         self,
@@ -157,6 +164,15 @@ class _FakeCognitoSession:
 
             if flow == "USER_PASSWORD_AUTH":
                 if params["USERNAME"] == self.email and params["PASSWORD"] == self.password:
+                    if self.require_mfa:
+                        return _FakeHttpResponse(
+                            200,
+                            {
+                                "ChallengeName": self.require_mfa,
+                                "Session": "mfa-session-xyz",
+                                "ChallengeParameters": {"USERNAME": self.user_id},
+                            },
+                        )
                     return _FakeHttpResponse(200, self._issue_tokens())
                 return _FakeHttpResponse(
                     400,
@@ -250,11 +266,58 @@ class _FakeCognitoSession:
 
 
 class TestCognitoAuthClient(unittest.IsolatedAsyncioTestCase):
-    """Test Cognito authentication flows."""
+    """Test Cognito authentication and IG-V2 RSA request signing."""
+
+    async def test_mobile_login_registers_rsa_public_key_and_signs_ig_v2(self) -> None:
+        session = _FakeCognitoSession()
+        client = CognitoAuthClient(session)  # type: ignore[arg-type]
+
+        tokens = await client.async_login(
+            "lockbox@example.com", "CorrectHorseBatteryStaple!", device_uuid="ha-fixed-uuid"
+        )
+        self.assertEqual(tokens.client_id, COGNITO_MOBILE_CLIENT_ID)
+        self.assertTrue(tokens.has_signing_key)
+        self.assertEqual(tokens.device_uuid, "ha-fixed-uuid")
+        self.assertEqual(len(session.calls), 1)
+
+        init_payload = session.calls[0][1]
+        self.assertEqual(init_payload["AuthFlow"], "USER_PASSWORD_AUTH")
+        meta = init_payload["ClientMetadata"]
+        self.assertEqual(meta["uuid"], "ha-fixed-uuid")
+        self.assertEqual(meta["platform"], "Android")
+        self.assertTrue(meta["publicKey"].startswith("-----BEGIN PUBLIC KEY-----\n"))
+        self.assertTrue(meta["publicKey"].endswith("\n-----END PUBLIC KEY-----"))
+
+        # Verify IG-V2 RSA-1024 SHA512 signature cryptographically using public exponent 65537
+        body = '{"query":"{ __typename }"}'
+        hdrs = build_igloohome_signed_headers(
+            method="POST",
+            url="https://api5.igloohome.co/graphql",
+            body_text=body,
+            bearer_token=tokens.access_token,
+            device_uuid=tokens.device_uuid,
+            modulus_hex=tokens.signing_key_n,
+            private_exponent_hex=tokens.signing_key_d,
+            timestamp="2026-12-14T20:00:00Z",
+        )
+        self.assertEqual(hdrs["x-ig-sig-version"], "IG-V2")
+        self.assertEqual(hdrs["x-ig-signature-key-id"], "ha-fixed-uuid")
+        sig_bytes = base64.b64decode(hdrs["x-ig-signature"])
+        self.assertEqual(len(sig_bytes), 128)
+        recovered = pow(
+            int.from_bytes(sig_bytes, "big"),
+            _RSA_EXPONENT,
+            int(tokens.signing_key_n, 16),
+        ).to_bytes(128, "big")
+        self.assertTrue(recovered.startswith(b"\x00\x01\xff"))
+        self.assertIn(_SHA512_DIGEST_INFO_PREFIX, recovered)
 
     async def test_srp_login_success_and_token_claims(self) -> None:
         session = _FakeCognitoSession()
-        client = CognitoAuthClient(session)  # type: ignore[arg-type]
+        client = CognitoAuthClient(
+            session,  # type: ignore[arg-type]
+            client_ids=(SRP_CLIENT_ID,),
+        )
 
         tokens = await client.async_login(
             "lockbox@example.com", "CorrectHorseBatteryStaple!"
@@ -273,13 +336,16 @@ class TestCognitoAuthClient(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(IgloohomeAuthError):
             await client.async_login("lockbox@example.com", "WrongPassword")
 
-        # Only 1 SRP handshake (InitiateAuth + RespondToAuthChallenge), NOT retried across clients
-        self.assertEqual(len(session.calls), 2)
+        # Immediately fails on first client without retrying fallback clients
+        self.assertEqual(len(session.calls), 1)
 
     async def test_fallback_to_user_password_auth_on_srp_rejection_or_migration(self) -> None:
         for kwargs in ({"reject_srp_param": True}, {"srp_user_not_found": True}):
             session = _FakeCognitoSession(**kwargs)
-            client = CognitoAuthClient(session)  # type: ignore[arg-type]
+            client = CognitoAuthClient(
+                session,  # type: ignore[arg-type]
+                client_ids=(SRP_CLIENT_ID,),
+            )
 
             tokens = await client.async_login(
                 "lockbox@example.com", "CorrectHorseBatteryStaple!"
@@ -288,7 +354,7 @@ class TestCognitoAuthClient(unittest.IsolatedAsyncioTestCase):
             flows = [c[1].get("AuthFlow") for c in session.calls if c[0] == "InitiateAuth"]
             self.assertEqual(flows, ["USER_SRP_AUTH", "USER_PASSWORD_AUTH"])
 
-    async def test_mfa_challenge_and_completion(self) -> None:
+    async def test_mfa_challenge_and_completion_preserves_signing_key(self) -> None:
         session = _FakeCognitoSession(require_mfa="SOFTWARE_TOKEN_MFA")
         client = CognitoAuthClient(session)  # type: ignore[arg-type]
 
@@ -299,6 +365,7 @@ class TestCognitoAuthClient(unittest.IsolatedAsyncioTestCase):
 
         mfa = ctx.exception
         self.assertEqual(mfa.challenge_name, "SOFTWARE_TOKEN_MFA")
+        self.assertIsNotNone(mfa.signing_key)
 
         with self.assertRaises(IgloohomeAuthError):
             await client.async_respond_to_mfa(
@@ -307,6 +374,7 @@ class TestCognitoAuthClient(unittest.IsolatedAsyncioTestCase):
                 challenge_parameters=mfa.challenge_parameters,
                 code="000000",
                 client_id=mfa.client_id,
+                signing_key=mfa.signing_key,
             )
 
         tokens = await client.async_respond_to_mfa(
@@ -316,19 +384,27 @@ class TestCognitoAuthClient(unittest.IsolatedAsyncioTestCase):
             code="123456",
             client_id=mfa.client_id,
             fallback_email="lockbox@example.com",
+            signing_key=mfa.signing_key,
         )
         self.assertEqual(tokens.email, "lockbox@example.com")
+        self.assertTrue(tokens.has_signing_key)
 
-    async def test_refresh_token_preserves_existing_refresh_token(self) -> None:
+    async def test_refresh_token_preserves_existing_refresh_and_signing_keys(self) -> None:
         session = _FakeCognitoSession()
         client = CognitoAuthClient(session)  # type: ignore[arg-type]
+        sk = generate_igloohome_signing_key("ha-test-uuid")
 
         refreshed = await client.async_refresh_tokens(
             "refresh-tok-abc",
-            "4n9nf9rng64t6k2au4ujttf9f0",
+            COGNITO_MOBILE_CLIENT_ID,
             fallback_email="lockbox@example.com",
+            device_uuid=sk.device_uuid,
+            signing_key_n=sk.modulus_hex,
+            signing_key_d=sk.private_exponent_hex,
         )
         self.assertEqual(refreshed.refresh_token, "refresh-tok-abc")
+        self.assertTrue(refreshed.has_signing_key)
+        self.assertEqual(refreshed.device_uuid, "ha-test-uuid")
         self.assertFalse(refreshed.is_expired())
 
     def test_decode_jwt_and_expiry_margin(self) -> None:

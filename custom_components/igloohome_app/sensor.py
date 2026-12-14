@@ -44,6 +44,9 @@ SENSOR_DESCRIPTIONS: tuple[IgloohomeSensorEntityDescription, ...] = (
             "battery_mode": dev.battery_mode,
             "battery_low": dev.battery_low,
             "is_external_battery": dev.is_external_battery,
+            "battery_updated_at": (
+                dev.battery_updated_at.isoformat() if dev.battery_updated_at else None
+            ),
             "bluetooth_device_name": dev.bluetooth_device_name,
             "linked_bridges": dev.linked_bridges,
         },
@@ -55,6 +58,7 @@ SENSOR_DESCRIPTIONS: tuple[IgloohomeSensorEntityDescription, ...] = (
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda dev: dev.firmware_version,
         extra_attrs_fn=lambda dev: {
+            "raw_firmware_version": dev.raw_firmware_version,
             "latest_firmware_version": dev.latest_firmware_version,
             "firmware_update_available": dev.firmware_update_available,
             "firmware_uid": dev.firmware_uid,

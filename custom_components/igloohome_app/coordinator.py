@@ -12,7 +12,7 @@ from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api import IgloohomeCloudClient, IgloohomeDevice
+from .api import IgloohomeBackendAuthError, IgloohomeCloudClient, IgloohomeDevice
 from .cognito import (
     CognitoAuthClient,
     CognitoTokens,
@@ -24,10 +24,13 @@ from .const import (
     COGNITO_CLIENT_IDS,
     CONF_ACCESS_TOKEN,
     CONF_CLIENT_ID,
+    CONF_DEVICE_UUID,
     CONF_ID_TOKEN,
     CONF_LOCKBOX_ONLY,
     CONF_REFRESH_TOKEN,
     CONF_SCAN_INTERVAL_MINUTES,
+    CONF_SIGNING_KEY_D,
+    CONF_SIGNING_KEY_N,
     CONF_TOKEN_EXPIRES_AT,
     CONF_USER_SUB,
     DEFAULT_SCAN_INTERVAL_MINUTES,
@@ -79,6 +82,9 @@ class IgloohomeDataUpdateCoordinator(DataUpdateCoordinator[dict[str, IgloohomeDe
                 user_sub=str(entry.data.get(CONF_USER_SUB, "")),
                 username=str(entry.data.get(CONF_USERNAME, "")),
                 email=str(entry.data.get(CONF_USERNAME, "")),
+                device_uuid=str(entry.data.get(CONF_DEVICE_UUID, "")),
+                signing_key_n=str(entry.data.get(CONF_SIGNING_KEY_N, "")),
+                signing_key_d=str(entry.data.get(CONF_SIGNING_KEY_D, "")),
             )
 
         self.client = IgloohomeCloudClient(
@@ -91,7 +97,7 @@ class IgloohomeDataUpdateCoordinator(DataUpdateCoordinator[dict[str, IgloohomeDe
         )
 
     def _handle_token_update(self, tokens: CognitoTokens) -> None:
-        """Persist refreshed Cognito tokens to the ConfigEntry."""
+        """Persist refreshed Cognito tokens and signing keys to the ConfigEntry."""
         new_data = {
             **self.config_entry.data,
             CONF_ACCESS_TOKEN: tokens.access_token,
@@ -102,13 +108,19 @@ class IgloohomeDataUpdateCoordinator(DataUpdateCoordinator[dict[str, IgloohomeDe
         }
         if tokens.user_sub:
             new_data[CONF_USER_SUB] = tokens.user_sub
+        if tokens.device_uuid:
+            new_data[CONF_DEVICE_UUID] = tokens.device_uuid
+        if tokens.signing_key_n:
+            new_data[CONF_SIGNING_KEY_N] = tokens.signing_key_n
+        if tokens.signing_key_d:
+            new_data[CONF_SIGNING_KEY_D] = tokens.signing_key_d
         self.hass.config_entries.async_update_entry(self.config_entry, data=new_data)
 
     async def _async_update_data(self) -> dict[str, IgloohomeDevice]:
         """Fetch the latest Lockbox & smart lock data from igloohome cloud."""
         try:
             return await self.client.async_fetch_devices(lockbox_only=self.lockbox_only)
-        except (IgloohomeAuthError, IgloohomeMfaRequired) as err:
+        except (IgloohomeAuthError, IgloohomeBackendAuthError, IgloohomeMfaRequired) as err:
             raise ConfigEntryAuthFailed(
                 f"igloohome authentication failed: {err}"
             ) from err

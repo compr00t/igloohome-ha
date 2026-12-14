@@ -36,6 +36,7 @@
       }
     },
     "error": {
+      "backend_token_rejected": "Cognito login succeeded, but the igloohome device backend rejected the session token. Check Home Assistant logs for details.",
       "cannot_connect": "Unable to connect to the igloohome cloud service. Please check your network and try again.",
       "invalid_auth": "Invalid email/username or password.",
       "invalid_mfa_code": "Invalid or expired verification code.",

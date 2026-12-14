@@ -10,8 +10,11 @@ from homeassistant.core import HomeAssistant
 
 from .const import (
     CONF_ACCESS_TOKEN,
+    CONF_DEVICE_UUID,
     CONF_ID_TOKEN,
     CONF_REFRESH_TOKEN,
+    CONF_SIGNING_KEY_D,
+    CONF_SIGNING_KEY_N,
     CONF_USER_SUB,
 )
 from .coordinator import IgloohomeConfigEntry
@@ -23,6 +26,9 @@ TO_REDACT = {
     CONF_ID_TOKEN,
     CONF_REFRESH_TOKEN,
     CONF_USER_SUB,
+    CONF_DEVICE_UUID,
+    CONF_SIGNING_KEY_N,
+    CONF_SIGNING_KEY_D,
     "email",
     "masterLockCode",
     "imei",

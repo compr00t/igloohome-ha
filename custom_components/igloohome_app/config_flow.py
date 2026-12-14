@@ -29,7 +29,7 @@ from homeassistant.helpers.selector import (
     TextSelectorType,
 )
 
-from .api import IgloohomeCloudClient
+from .api import IgloohomeBackendAuthError, IgloohomeCloudClient
 from .cognito import (
     CognitoAuthClient,
     CognitoTokens,
@@ -40,10 +40,13 @@ from .cognito import (
 from .const import (
     CONF_ACCESS_TOKEN,
     CONF_CLIENT_ID,
+    CONF_DEVICE_UUID,
     CONF_ID_TOKEN,
     CONF_LOCKBOX_ONLY,
     CONF_REFRESH_TOKEN,
     CONF_SCAN_INTERVAL_MINUTES,
+    CONF_SIGNING_KEY_D,
+    CONF_SIGNING_KEY_N,
     CONF_TOKEN_EXPIRES_AT,
     CONF_USER_SUB,
     DEFAULT_SCAN_INTERVAL_MINUTES,
@@ -134,6 +137,9 @@ class IgloohomeAppConfigFlow(ConfigFlow, domain=DOMAIN):
             CONF_TOKEN_EXPIRES_AT: active_tokens.expires_at,
             CONF_CLIENT_ID: active_tokens.client_id,
             CONF_USER_SUB: active_tokens.user_sub,
+            CONF_DEVICE_UUID: active_tokens.device_uuid,
+            CONF_SIGNING_KEY_N: active_tokens.signing_key_n,
+            CONF_SIGNING_KEY_D: active_tokens.signing_key_d,
             CONF_LOCKBOX_ONLY: self._pending_lockbox_only,
         }
 
@@ -191,7 +197,11 @@ class IgloohomeAppConfigFlow(ConfigFlow, domain=DOMAIN):
             except IgloohomeMfaRequired as mfa_err:
                 self._mfa_challenge = mfa_err
                 return await self.async_step_mfa()
-            except IgloohomeAuthError:
+            except IgloohomeBackendAuthError as err:
+                _LOGGER.error("Cognito login succeeded, but GraphQL rejected token: %s", err)
+                errors["base"] = "backend_token_rejected"
+            except IgloohomeAuthError as err:
+                _LOGGER.warning("igloohome Cognito authentication failed: %s", err)
                 errors["base"] = "invalid_auth"
             except IgloohomeConnectionError:
                 errors["base"] = "cannot_connect"
@@ -229,6 +239,7 @@ class IgloohomeAppConfigFlow(ConfigFlow, domain=DOMAIN):
                     code=code,
                     client_id=self._mfa_challenge.client_id,
                     fallback_email=self._pending_username,
+                    signing_key=self._mfa_challenge.signing_key,
                 )
                 self._mfa_challenge = None
                 return await self._async_verify_cloud_and_finish(tokens)
@@ -277,16 +288,23 @@ class IgloohomeAppConfigFlow(ConfigFlow, domain=DOMAIN):
 
             session = async_get_clientsession(self.hass)
             auth_client = CognitoAuthClient(session)
+            reauth_entry = self._get_reauth_entry()
+            existing_uuid = str(reauth_entry.data.get(CONF_DEVICE_UUID, "")) or None
             try:
                 tokens = await auth_client.async_login(
                     self._pending_username,
                     self._pending_password,
+                    device_uuid=existing_uuid,
                 )
                 return await self._async_verify_cloud_and_finish(tokens)
             except IgloohomeMfaRequired as mfa_err:
                 self._mfa_challenge = mfa_err
                 return await self.async_step_mfa()
-            except IgloohomeAuthError:
+            except IgloohomeBackendAuthError as err:
+                _LOGGER.error("Cognito login succeeded, but GraphQL rejected token: %s", err)
+                errors["base"] = "backend_token_rejected"
+            except IgloohomeAuthError as err:
+                _LOGGER.warning("igloohome Cognito authentication failed: %s", err)
                 errors["base"] = "invalid_auth"
             except IgloohomeConnectionError:
                 errors["base"] = "cannot_connect"
@@ -327,16 +345,22 @@ class IgloohomeAppConfigFlow(ConfigFlow, domain=DOMAIN):
 
             session = async_get_clientsession(self.hass)
             auth_client = CognitoAuthClient(session)
+            existing_uuid = str(reconfig_entry.data.get(CONF_DEVICE_UUID, "")) or None
             try:
                 tokens = await auth_client.async_login(
                     self._pending_username,
                     self._pending_password,
+                    device_uuid=existing_uuid,
                 )
                 return await self._async_verify_cloud_and_finish(tokens)
             except IgloohomeMfaRequired as mfa_err:
                 self._mfa_challenge = mfa_err
                 return await self.async_step_mfa()
-            except IgloohomeAuthError:
+            except IgloohomeBackendAuthError as err:
+                _LOGGER.error("Cognito login succeeded, but GraphQL rejected token: %s", err)
+                errors["base"] = "backend_token_rejected"
+            except IgloohomeAuthError as err:
+                _LOGGER.warning("igloohome Cognito authentication failed: %s", err)
                 errors["base"] = "invalid_auth"
             except IgloohomeConnectionError:
                 errors["base"] = "cannot_connect"

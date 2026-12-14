@@ -36,6 +36,7 @@
       }
     },
     "error": {
+      "backend_token_rejected": "Cognito-Login war erfolgreich, aber das igloohome-Geräte-Backend hat das Token abgelehnt. Details stehen im Home Assistant Protokoll.",
       "cannot_connect": "Verbindung zur igloohome-Cloud fehlgeschlagen. Bitte überprüfe deine Netzwerkverbindung.",
       "invalid_auth": "Ungültige E-Mail-Adresse / Benutzername oder falsches Passwort.",
       "invalid_mfa_code": "Ungültiger oder abgelaufener Bestätigungscode.",

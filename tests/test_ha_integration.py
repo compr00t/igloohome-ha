@@ -17,6 +17,7 @@ from homeassistant.exceptions import ConfigEntryAuthFailed  # noqa: E402
 
 from custom_components.igloohome_app import (  # noqa: E402
     _async_update_listener,
+    async_remove_entry,
     async_setup_entry,
     async_unload_entry,
 )
@@ -92,10 +93,13 @@ def _sample_tokens() -> CognitoTokens:
         id_token="secret-id-jwt",
         refresh_token="secret-refresh-token",
         expires_at=time.time() + 3600,
-        client_id="4n9nf9rng64t6k2au4ujttf9f0",
+        client_id="eaj0amp7ddd7peis11075spd0",
         user_sub="sub-uuid-999",
         username="user@example.com",
         email="user@example.com",
+        device_uuid="ha-test-device-uuid",
+        signing_key_n="deadbeef",
+        signing_key_d="cafebabe",
     )
 
 
@@ -306,10 +310,22 @@ class TestConfigFlowAndPlatforms(unittest.IsolatedAsyncioTestCase):
             await _async_update_listener(hass, entry)
             self.assertEqual(hass.config_entries.reloaded_entries, [])
 
+            # Verify diagnostics redacts signing keys too
+            diag_after = await async_get_config_entry_diagnostics(hass, entry)
+            self.assertEqual(diag_after["entry"]["data"]["signing_key_d"], "**REDACTED**")
+            self.assertEqual(diag_after["entry"]["data"]["device_uuid"], "**REDACTED**")
+
             # Changing entry.options DOES reload the entry
             entry.options[CONF_SCAN_INTERVAL_MINUTES] = 45
             await _async_update_listener(hass, entry)
             self.assertEqual(hass.config_entries.reloaded_entries, ["entry_test"])
+
+            with patch(
+                "custom_components.igloohome_app.coordinator.IgloohomeCloudClient.async_delete_app_session",
+                new=AsyncMock(),
+            ) as mock_del:
+                await async_remove_entry(hass, entry)
+                mock_del.assert_awaited_once()
 
             self.assertTrue(await async_unload_entry(hass, entry))
 

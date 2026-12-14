@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -17,15 +19,21 @@ from .cognito import (
     CognitoTokens,
     IgloohomeAuthError,
     IgloohomeConnectionError,
+    IgloohomeError,
+    build_igloohome_signed_headers,
 )
 from .const import (
     BATTERY_LOW_36,
     BATTERY_LOW_41,
     BATTERY_LOW_DEFAULT,
     BATTERY_REPLACE,
+    COGNITO_MOBILE_CLIENT_ID,
     DEVICE_MODEL_PREFIXES,
+    IGLOOACCESS_GRAPHQL_URL,
     IGLOOCONNECT_GRAPHQL_URL,
+    IGLOOHOME_DFU_GRAPHQL_URL,
     IGLOOHOME_GRAPHQL_URL,
+    IGLOOHOME_USER_AGENT,
     LIMIT_36_PREFIXES,
     LIMIT_41_PREFIXES,
     LOCKBOX_PREFIXES,
@@ -35,6 +43,11 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 _GRAPHQL_TIMEOUT = ClientTimeout(total=25)
+
+
+class IgloohomeBackendAuthError(IgloohomeError):
+    """Raised when Cognito login succeeded, but the GraphQL API rejected the token."""
+
 
 _CANNOT_QUERY_FIELD_RE = re.compile(
     r'Cannot query field ["\']([A-Za-z0-9_]+)["\'] on type ["\']([A-Za-z0-9_]+)["\']'
@@ -100,6 +113,7 @@ query IntrospectIgloohomeSchema {
 }
 """
 
+# Verified against production https://api5.igloohome.co/graphql schema
 _DEFAULT_DEVICE_CONNECTION_QUERY = """
 query GetDevices($first: Int, $after: String) {
   deviceConnection(first: $first, after: $after) {
@@ -110,29 +124,54 @@ query GetDevices($first: Int, $after: String) {
     edges {
       node {
         _id
+        bluetoothDeviceName
         name
         kind
-        bluetoothDeviceName
+        sku
+        manufacturerProductType
+        isRemoved
         batteryStatus
-        batteryInstalled
-        isExternalBatteryLevel
+        batteryStatusUpdateTime
         lastSyncActivity
-        lastBluetoothSync
-        lockStatus
-        doorStatus
         isOnline
-        pairingData {
-          firmwareVersion
+        firmwareVersion
+        rawFirmwareVersion
+        hasDfuUpdate
+        newFirmwareVersion
+        newFirmwareByteLength
+        bleAdvertisementData
+        otaFailureStatus
+        createdAt
+        updatedAt
+        dfuStatus {
+          status
+          progress
+          currentFwVer
+          targetFwVer
+          scheduledAt
+          updatedAt
         }
-        properties {
+        hasBridgeConnection {
+          hasBridge
+          isOnline
+          bridgeName
           _id
-          name
         }
         proxyRefs {
           _id
           name
           bluetoothDeviceName
           isOnline
+        }
+        connectedDeviceRefs {
+          _id
+          name
+          bluetoothDeviceName
+          isOnline
+        }
+        propertyRefs {
+          _id
+          name
         }
       }
     }
@@ -156,6 +195,7 @@ query GetLocks($first: Int, $after: String) {
         batteryInstalled
         batteryStatusUpdateTime
         lastSyncActivity
+        firmwareVersion
         pairingData {
           firmwareVersion
         }
@@ -175,21 +215,23 @@ query GetDeviceDetail($_id: String!) {
     _id
     name
     kind
+    sku
     bluetoothDeviceName
     batteryStatus
-    batteryInstalled
-    isExternalBatteryLevel
+    batteryStatusUpdateTime
     lastSyncActivity
-    lastBluetoothSync
-    lockStatus
-    doorStatus
     isOnline
-    pairingData {
-      firmwareVersion
-    }
-    properties {
-      _id
-      name
+    firmwareVersion
+    rawFirmwareVersion
+    hasDfuUpdate
+    newFirmwareVersion
+    newFirmwareByteLength
+    bleAdvertisementData
+    updatedAt
+    dfuStatus {
+      status
+      currentFwVer
+      targetFwVer
     }
     proxyRefs {
       _id
@@ -197,6 +239,41 @@ query GetDeviceDetail($_id: String!) {
       bluetoothDeviceName
       isOnline
     }
+    propertyRefs {
+      _id
+      name
+    }
+  }
+}
+"""
+
+# Verified against production https://dfu-api.igloodeveloper.co/graphql schema
+_DFU_BATCH_QUERY = """
+query DfuData($versionInfoArray: [VersionInfo], $email: String) {
+  dfuData(versionInfoArray: $versionInfoArray, email: $email) {
+    bleDeviceName
+    firmwareUid
+    firmwareUidShorten
+    hasUpdate
+    latestFirmwareUid
+    latestFirmwareUidShorten
+    firmwareByteLength
+    firmwareV2 {
+      fwType
+      firmwareByteLength
+      priority
+      hasUpdate
+      firmwareUid
+      latestFirmwareUid
+    }
+  }
+}
+"""
+
+_DELETE_APP_SESSION_MUTATION = """
+mutation DeleteAppSession {
+  userAppSessionDeleteOne {
+    __typename
   }
 }
 """
@@ -227,7 +304,9 @@ _DESIRED_SCALAR_DEVICE_FIELDS = (
     "name",
     "deviceName",
     "kind",
+    "sku",
     "type",
+    "isRemoved",
     "batteryStatus",
     "batteryLevel",
     "batteryPercent",
@@ -235,6 +314,11 @@ _DESIRED_SCALAR_DEVICE_FIELDS = (
     "batteryStatusUpdateTime",
     "isExternalBatteryLevel",
     "firmwareVersion",
+    "rawFirmwareVersion",
+    "newFirmwareVersion",
+    "newFirmwareByteLength",
+    "hasDfuUpdate",
+    "bleAdvertisementData",
     "latestFirmwareVersion",
     "targetFirmwareVersion",
     "firmwareUid",
@@ -253,6 +337,20 @@ _DESIRED_SCALAR_DEVICE_FIELDS = (
 )
 
 _DESIRED_NESTED_OBJECT_FIELDS: dict[str, tuple[str, ...]] = {
+    "dfuStatus": (
+        "status",
+        "progress",
+        "currentFwVer",
+        "targetFwVer",
+        "scheduledAt",
+        "updatedAt",
+    ),
+    "hasBridgeConnection": (
+        "hasBridge",
+        "isOnline",
+        "bridgeName",
+        "_id",
+    ),
     "pairingData": (
         "firmwareVersion",
         "latestFirmwareVersion",
@@ -280,18 +378,26 @@ _DESIRED_NESTED_OBJECT_FIELDS: dict[str, tuple[str, ...]] = {
         "size",
         "firmwareSizeBytes",
     ),
+    "propertyRefs": ("_id", "name"),
     "properties": ("_id", "name"),
     "proxyRefs": ("_id", "name", "bluetoothDeviceName", "isOnline"),
-    "connectedDeviceRefs": ("_id", "name", "bluetoothDeviceName"),
+    "connectedDeviceRefs": ("_id", "name", "bluetoothDeviceName", "isOnline"),
 }
 
 
-def resolve_model_name(bluetooth_id: str, kind: str | None = None) -> str:
-    """Resolve human-readable igloohome model name from a 12-char Bluetooth ID."""
-    bt_upper = (bluetooth_id or "").upper()
-    for prefix, model_name in DEVICE_MODEL_PREFIXES:
-        if bt_upper.startswith(prefix):
-            return model_name
+def resolve_model_name(
+    bluetooth_id: str,
+    kind: str | None = None,
+    sku: str | None = None,
+) -> str:
+    """Resolve human-readable igloohome model name from Bluetooth ID or SKU."""
+    for candidate in (bluetooth_id, sku):
+        cand_upper = (candidate or "").upper()
+        if not cand_upper:
+            continue
+        for prefix, model_name in DEVICE_MODEL_PREFIXES:
+            if cand_upper.startswith(prefix):
+                return model_name
     if kind:
         return f"igloohome {kind.capitalize()}"
     return "igloohome Smart Lock"
@@ -301,11 +407,13 @@ def is_lockbox_device(
     bluetooth_id: str,
     name: str | None = None,
     kind: str | None = None,
+    sku: str | None = None,
 ) -> bool:
     """Return True if the device is an igloohome Keybox / Lockbox."""
-    bt_upper = (bluetooth_id or "").upper()
-    if any(bt_upper.startswith(p) for p in LOCKBOX_PREFIXES):
-        return True
+    for candidate in (bluetooth_id, sku):
+        cand_upper = (candidate or "").upper()
+        if cand_upper and any(cand_upper.startswith(p) for p in LOCKBOX_PREFIXES):
+            return True
     combined = f"{name or ''} {kind or ''}".lower()
     return "lockbox" in combined or "keybox" in combined
 
@@ -392,8 +500,24 @@ def parse_iso_datetime(value: Any) -> datetime | None:
     return None
 
 
+def decode_ble_adv_hex(raw_adv: str | None) -> str:
+    """Convert Base64 (or hex) BLE advertisement data into uppercase hex for DFU API."""
+    if not raw_adv:
+        return ""
+    cleaned = raw_adv.strip()
+    if not cleaned:
+        return ""
+    if re.fullmatch(r"[0-9a-fA-F]+", cleaned) and len(cleaned) % 2 == 0:
+        return cleaned.upper()
+    try:
+        decoded = base64.b64decode(cleaned, validate=True)
+        return decoded.hex().upper()
+    except (binascii.Error, ValueError):
+        return ""
+
+
 def is_newer_firmware_version(current: str | None, candidate: str | None) -> bool:
-    """Compare two firmware strings safely (supports semver 'v1.4.2' and hex/numeric '00020006')."""
+    """Compare two firmware strings safely (supports semver '10.01.00.17' and hex '10010017')."""
     if not current or not candidate:
         return False
     c_clean = current.strip().lstrip("vV")
@@ -410,9 +534,10 @@ def is_newer_firmware_version(current: str | None, candidate: str | None) -> boo
         except ValueError:
             pass
 
-    # Compare equal-length numeric/hex firmware codes (e.g. "00020006" vs "00020008")
-    if len(c_clean) == len(n_clean) and re.fullmatch(r"[0-9a-fA-F]+", c_clean) and re.fullmatch(
-        r"[0-9a-fA-F]+", n_clean
+    if (
+        len(c_clean) == len(n_clean)
+        and re.fullmatch(r"[0-9a-fA-F]+", c_clean)
+        and re.fullmatch(r"[0-9a-fA-F]+", n_clean)
     ):
         return int(n_clean, 16) > int(c_clean, 16)
 
@@ -432,7 +557,6 @@ def _strip_empty_graphql_blocks(query: str) -> str:
 
 def prune_graphql_field(query: str, field_name: str) -> str:
     """Remove an unsupported field (and any nested selection block) from a GraphQL query."""
-    # Remove object field with nested braces: fieldName { ... } or fieldName(...) { ... }
     pattern_block = re.compile(
         rf"\b{re.escape(field_name)}\b(?:\s*\([^)]*\))?\s*\{{[^{{}}]*\}}",
         re.MULTILINE,
@@ -441,7 +565,6 @@ def prune_graphql_field(query: str, field_name: str) -> str:
     if count > 0:
         return _strip_empty_graphql_blocks(new_query)
 
-    # Remove scalar field token on its own line or inline
     pattern_scalar = re.compile(rf"(?m)^\s*{re.escape(field_name)}\b\s*$\n?")
     new_query, count = pattern_scalar.subn("", query)
     if count > 0:
@@ -465,11 +588,14 @@ class IgloohomeDevice:
     battery_low: bool | None
     battery_mode: str
     is_external_battery: bool = False
+    battery_updated_at: datetime | None = None
     firmware_version: str | None = None
+    raw_firmware_version: str | None = None
     latest_firmware_version: str | None = None
     firmware_update_available: bool = False
     firmware_uid: str | None = None
     firmware_size_bytes: int | None = None
+    ble_advertisement_data: str | None = None
     last_sync: datetime | None = None
     last_bluetooth_sync: datetime | None = None
     lock_status: str | None = None
@@ -516,6 +642,8 @@ class IgloohomeCloudClient:
         password: str,
         tokens: CognitoTokens | None = None,
         graphql_url: str = IGLOOHOME_GRAPHQL_URL,
+        dfu_graphql_url: str | None = IGLOOHOME_DFU_GRAPHQL_URL,
+        access_graphql_url: str = IGLOOACCESS_GRAPHQL_URL,
         connect_graphql_url: str = IGLOOCONNECT_GRAPHQL_URL,
         on_token_update: Callable[[CognitoTokens], None] | None = None,
     ) -> None:
@@ -526,6 +654,8 @@ class IgloohomeCloudClient:
         self._password = password
         self._tokens = tokens
         self._graphql_url = graphql_url
+        self._dfu_graphql_url = dfu_graphql_url
+        self._access_graphql_url = access_graphql_url
         self._connect_graphql_url = connect_graphql_url
         self._on_token_update = on_token_update
 
@@ -551,13 +681,15 @@ class IgloohomeCloudClient:
         """Return non-sensitive schema discovery metadata for HA diagnostics."""
         return {
             "graphql_url": self._graphql_url,
+            "dfu_graphql_url": self._dfu_graphql_url,
             "preferred_bearer": self._preferred_bearer,
+            "has_signing_key": bool(self._tokens and self._tokens.has_signing_key),
             "schema_checked": self._schema_checked,
             "introspection_supported": self._introspection_supported,
             "discovered_queries": self._discovered_queries,
             "discovered_dfu_queries": [q.get("name") for q in self._discovered_dfu_queries],
-            "active_list_root": self._dynamic_list_root,
-            "active_detail_root": self._dynamic_detail_root,
+            "active_list_root": self._dynamic_list_root or "deviceConnection",
+            "active_detail_root": self._dynamic_detail_root or "deviceFindById",
         }
 
     def _set_tokens(self, tokens: CognitoTokens) -> None:
@@ -566,17 +698,45 @@ class IgloohomeCloudClient:
         if self._on_token_update is not None:
             self._on_token_update(tokens)
 
-    async def async_ensure_valid_tokens(self, *, force_refresh: bool = False) -> CognitoTokens:
+    def _needs_mobile_session_upgrade(self, tokens: CognitoTokens) -> bool:
+        """Return True if targeting api5 without a registered IG-V2 signing key."""
+        return (
+            self._graphql_url == IGLOOHOME_GRAPHQL_URL
+            and not tokens.has_signing_key
+            and COGNITO_MOBILE_CLIENT_ID in getattr(self._auth, "_client_ids", ())
+            and bool(self._username and self._password)
+        )
+
+    async def async_ensure_valid_tokens(
+        self,
+        *,
+        force_refresh: bool = False,
+        force_relogin: bool = False,
+    ) -> CognitoTokens:
         """Ensure valid Cognito tokens, refreshing or re-authenticating as needed."""
-        if self._tokens and not force_refresh and not self._tokens.is_expired():
+        if (
+            self._tokens
+            and not force_refresh
+            and not force_relogin
+            and not self._tokens.is_expired()
+            and not self._needs_mobile_session_upgrade(self._tokens)
+        ):
             return self._tokens
 
-        if self._tokens and self._tokens.refresh_token:
+        if (
+            not force_relogin
+            and self._tokens
+            and self._tokens.refresh_token
+            and not self._needs_mobile_session_upgrade(self._tokens)
+        ):
             try:
                 refreshed = await self._auth.async_refresh_tokens(
                     self._tokens.refresh_token,
                     self._tokens.client_id,
                     fallback_email=self._username,
+                    device_uuid=self._tokens.device_uuid,
+                    signing_key_n=self._tokens.signing_key_n,
+                    signing_key_d=self._tokens.signing_key_d,
                 )
                 self._set_tokens(refreshed)
                 return refreshed
@@ -586,11 +746,17 @@ class IgloohomeCloudClient:
         if not self._username or not self._password:
             raise IgloohomeAuthError("Stored session expired and credentials are unavailable")
 
-        preferred_client = self._tokens.client_id if self._tokens else None
+        existing_uuid = self._tokens.device_uuid if self._tokens else None
+        preferred_client = (
+            self._tokens.client_id
+            if (self._tokens and self._tokens.has_signing_key)
+            else None
+        )
         fresh = await self._auth.async_login(
             self._username,
             self._password,
             preferred_client_id=preferred_client,
+            device_uuid=existing_uuid or None,
         )
         self._set_tokens(fresh)
         return fresh
@@ -607,22 +773,38 @@ class IgloohomeCloudClient:
         query: str,
         variables: dict[str, Any] | None,
         bearer_token: str,
+        tokens: CognitoTokens | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """Execute a single HTTP POST against a GraphQL endpoint."""
-        headers = {
-            "Authorization": f"Bearer {bearer_token}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        }
         payload: dict[str, Any] = {"query": query}
         if variables is not None:
             payload["variables"] = variables
+        body_text = json.dumps(payload, separators=(",", ":"))
+
+        active_tokens = tokens or self._tokens
+        if url == self._graphql_url and active_tokens and active_tokens.has_signing_key:
+            headers = build_igloohome_signed_headers(
+                method="POST",
+                url=url,
+                body_text=body_text,
+                bearer_token=bearer_token,
+                device_uuid=active_tokens.device_uuid,
+                modulus_hex=active_tokens.signing_key_n,
+                private_exponent_hex=active_tokens.signing_key_d,
+            )
+        else:
+            headers = {
+                "Authorization": f"Bearer {bearer_token}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": IGLOOHOME_USER_AGENT,
+            }
 
         try:
             async with self._session.post(
                 url,
                 headers=headers,
-                data=json.dumps(payload),
+                data=body_text,
                 timeout=_GRAPHQL_TIMEOUT,
             ) as resp:
                 raw_text = await resp.text()
@@ -651,16 +833,15 @@ class IgloohomeCloudClient:
         target_url = url or self._graphql_url
         tokens = await self.async_ensure_valid_tokens()
         status, body = await self._raw_graphql_post(
-            target_url, query, variables, self._select_bearer(tokens)
+            target_url, query, variables, self._select_bearer(tokens), tokens
         )
 
         if status == 401:
-            # Try alternate token type (id_token vs access_token) before refreshing
             alt_pref = "id" if self._preferred_bearer == "access" else "access"
             alt_token = tokens.id_token if alt_pref == "id" else tokens.access_token
             if alt_token and alt_token != self._select_bearer(tokens):
                 alt_status, alt_body = await self._raw_graphql_post(
-                    target_url, query, variables, alt_token
+                    target_url, query, variables, alt_token, tokens
                 )
                 if alt_status != 401:
                     self._preferred_bearer = alt_pref
@@ -669,10 +850,38 @@ class IgloohomeCloudClient:
         if status == 401:
             tokens = await self.async_ensure_valid_tokens(force_refresh=True)
             status, body = await self._raw_graphql_post(
-                target_url, query, variables, self._select_bearer(tokens)
+                target_url, query, variables, self._select_bearer(tokens), tokens
             )
-            if status == 401:
-                raise IgloohomeAuthError("igloohome GraphQL backend rejected authentication token")
+
+        if status == 401 and self._username and self._password:
+            # Re-register mobile IG-V2 session keypair if server invalidated the session
+            tokens = await self.async_ensure_valid_tokens(force_relogin=True)
+            status, body = await self._raw_graphql_post(
+                target_url, query, variables, self._select_bearer(tokens), tokens
+            )
+
+        if status == 401 and url is None and self._graphql_url != self._access_graphql_url:
+            _LOGGER.warning(
+                "%s returned HTTP 401 for Cognito client %s; falling back to %s",
+                target_url,
+                tokens.client_id,
+                self._access_graphql_url,
+            )
+            alt_status, alt_body = await self._raw_graphql_post(
+                self._access_graphql_url,
+                query,
+                variables,
+                self._select_bearer(tokens),
+                tokens,
+            )
+            if alt_status != 401:
+                self._graphql_url = self._access_graphql_url
+                status, body = alt_status, alt_body
+
+        if status == 401:
+            raise IgloohomeBackendAuthError(
+                f"GraphQL backend ({target_url}) rejected Cognito token (HTTP 401)"
+            )
 
         if status >= 500:
             raise IgloohomeConnectionError(
@@ -680,6 +889,15 @@ class IgloohomeCloudClient:
             )
 
         return body
+
+    async def async_delete_app_session(self) -> None:
+        """Delete the registered Home Assistant app session on entry removal (best-effort)."""
+        if not self._tokens or not self._tokens.has_signing_key:
+            return
+        try:
+            await self.async_graphql(_DELETE_APP_SESSION_MUTATION)
+        except IgloohomeError as err:
+            _LOGGER.debug("Ignoring error deleting app session during removal: %s", err)
 
     async def _discover_schema_once(self) -> None:
         """Attempt one-time GraphQL schema introspection to build exact queries."""
@@ -711,13 +929,11 @@ class IgloohomeCloudClient:
                 q_by_name[q_name] = qf
                 self._discovered_queries.append(q_name)
 
-        # Identify DFU / firmware root queries if exposed on Query
         for q_name, qf in q_by_name.items():
             lower_q = q_name.lower()
             if any(k in lower_q for k in ("dfu", "firmware")):
                 self._discovered_dfu_queries.append(qf)
 
-        # Build optimal list query
         list_candidates = (
             "deviceConnection",
             "lockConnection",
@@ -802,7 +1018,6 @@ class IgloohomeCloudClient:
                     )
                     break
 
-        # Build optimal detail query (deviceFindById / lockFindById)
         for detail_cand in ("deviceFindById", "lockFindById"):
             if detail_cand not in q_by_name:
                 continue
@@ -855,7 +1070,6 @@ class IgloohomeCloudClient:
                 if base_kind not in ("OBJECT", "INTERFACE", "UNION"):
                     selected.append(scalar_name)
 
-        # Also automatically include any scalar field on the device mentioning firmware or dfu or battery
         for f_name, f_meta in available.items():
             if f_name in selected:
                 continue
@@ -918,12 +1132,13 @@ class IgloohomeCloudClient:
                     did_match = _DID_YOU_MEAN_RE.search(msg)
                     if did_match:
                         suggested = did_match.group(1)
-                        updated = re.sub(rf"\b{re.escape(bad_field)}\b", suggested, query, count=1)
+                        updated = re.sub(
+                            rf"\b{re.escape(bad_field)}\b", suggested, query, count=1
+                        )
                         if updated != query:
                             query = updated
                             pruned_any = True
                             continue
-                    # Root query field does not exist at all
                     return resp
 
                 updated = prune_graphql_field(query, bad_field)
@@ -936,15 +1151,18 @@ class IgloohomeCloudClient:
 
         return resp
 
-    async def async_fetch_devices(self, *, lockbox_only: bool = False) -> dict[str, IgloohomeDevice]:
-        """Fetch all paired igloohome devices (with battery & firmware telemetry)."""
+    async def async_fetch_devices(
+        self, *, lockbox_only: bool = False
+    ) -> dict[str, IgloohomeDevice]:
+        """Fetch all paired igloohome devices (with battery & DFU firmware status)."""
         await self._discover_schema_once()
 
         raw_nodes = await self._fetch_raw_device_nodes()
 
-        # Enrich nodes missing firmwareVersion via detail query if available
         enriched_nodes: list[dict[str, Any]] = []
         for node in raw_nodes:
+            if node.get("isRemoved") is True:
+                continue
             if not self._extract_firmware_version(node) and node.get("_id"):
                 detail = await self._fetch_device_detail(str(node["_id"]))
                 if detail:
@@ -952,7 +1170,10 @@ class IgloohomeCloudClient:
                     if isinstance(node.get("pairingData"), dict) and isinstance(
                         detail.get("pairingData"), dict
                     ):
-                        merged["pairingData"] = {**node["pairingData"], **detail["pairingData"]}
+                        merged["pairingData"] = {
+                            **node["pairingData"],
+                            **detail["pairingData"],
+                        }
                     node = merged
             enriched_nodes.append(node)
 
@@ -963,12 +1184,105 @@ class IgloohomeCloudClient:
                 continue
             if lockbox_only and not dev.is_lockbox:
                 continue
-            # Query optional cloud DFU/firmware check if discovered in schema
             if self._discovered_dfu_queries and dev.bluetooth_device_name:
                 await self._enrich_dfu_info(dev)
             devices[dev.unique_id] = dev
 
+        if devices and self._dfu_graphql_url:
+            await self._async_check_dfu_service(devices)
+
         return devices
+
+    async def _async_check_dfu_service(
+        self, devices: dict[str, IgloohomeDevice]
+    ) -> None:
+        """Query igloohome's official DFU GraphQL service for firmware updates."""
+        if not self._dfu_graphql_url:
+            return
+
+        version_info_array: list[dict[str, str]] = []
+        by_bt_name: dict[str, IgloohomeDevice] = {}
+        for dev in devices.values():
+            fw_code = dev.raw_firmware_version or dev.firmware_version
+            if not dev.bluetooth_device_name or not fw_code:
+                continue
+            by_bt_name[dev.bluetooth_device_name] = dev
+            version_info_array.append(
+                {
+                    "bleDeviceName": dev.bluetooth_device_name,
+                    "firmwareVersion": fw_code,
+                    "bleAdvDataHex": decode_ble_adv_hex(dev.ble_advertisement_data),
+                }
+            )
+
+        if not version_info_array:
+            return
+
+        tokens = self._tokens
+        if tokens is None:
+            return
+
+        email = tokens.email or self._username
+        try:
+            status, body = await self._raw_graphql_post(
+                self._dfu_graphql_url,
+                _DFU_BATCH_QUERY,
+                {"versionInfoArray": version_info_array, "email": email},
+                tokens.access_token,
+                tokens,
+            )
+            if status != 200:
+                _LOGGER.debug("DFU check returned HTTP %s; keeping device DFU state", status)
+                return
+        except IgloohomeConnectionError as err:
+            _LOGGER.debug("DFU service unreachable (%s); keeping device DFU state", err)
+            return
+
+        dfu_items = (body.get("data") or {}).get("dfuData")
+        if not isinstance(dfu_items, list):
+            return
+
+        for item in dfu_items:
+            if not isinstance(item, dict):
+                continue
+            bt_name = str(item.get("bleDeviceName") or "").strip()
+            target_dev = by_bt_name.get(bt_name)
+            if target_dev is None:
+                continue
+            self._apply_dfu_service_item(target_dev, item)
+
+    @staticmethod
+    def _apply_dfu_service_item(
+        device: IgloohomeDevice, item: dict[str, Any]
+    ) -> None:
+        """Merge a DfuData item from dfu-api.igloodeveloper.co onto IgloohomeDevice."""
+        fw_v2 = item.get("firmwareV2") if isinstance(item.get("firmwareV2"), dict) else {}
+
+        has_update = bool(item.get("hasUpdate")) or bool(fw_v2.get("hasUpdate"))
+        latest_uid = (
+            item.get("latestFirmwareUidShorten")
+            or item.get("latestFirmwareUid")
+            or fw_v2.get("latestFirmwareUid")
+        )
+        current_uid = (
+            item.get("firmwareUidShorten")
+            or item.get("firmwareUid")
+            or fw_v2.get("firmwareUid")
+        )
+        byte_len = item.get("firmwareByteLength") or fw_v2.get("firmwareByteLength")
+
+        if current_uid and not device.firmware_uid:
+            device.firmware_uid = str(current_uid).strip()
+        if isinstance(byte_len, (int, float)) and byte_len > 0:
+            device.firmware_size_bytes = int(byte_len)
+
+        if has_update:
+            device.firmware_update_available = True
+            if latest_uid:
+                device.latest_firmware_version = str(latest_uid).strip()
+                device.firmware_uid = str(latest_uid).strip()
+        elif not device.firmware_update_available and device.firmware_version:
+            device.latest_firmware_version = device.firmware_version
 
     async def _fetch_raw_device_nodes(self) -> list[dict[str, Any]]:
         """Fetch raw device dictionaries from primary (and fallback) GraphQL queries."""
@@ -995,7 +1309,6 @@ class IgloohomeCloudClient:
             if nodes:
                 return nodes
 
-        # Secondary fallback: iglooconnect activeDevicesFindByVendorV2 if user_sub is present
         if self._tokens and self._tokens.user_sub:
             try:
                 resp = await self._execute_prunable_graphql(
@@ -1021,7 +1334,7 @@ class IgloohomeCloudClient:
                         )
                 if fallback_nodes:
                     return fallback_nodes
-            except IgloohomeConnectionError:
+            except (IgloohomeConnectionError, IgloohomeBackendAuthError):
                 pass
 
         return []
@@ -1048,7 +1361,6 @@ class IgloohomeCloudClient:
             if not isinstance(data, dict):
                 break
 
-            # Support renamed root field if "Did you mean" updated it
             container = data.get(root_field)
             if container is None and len(data) == 1:
                 container = next(iter(data.values()))
@@ -1072,7 +1384,12 @@ class IgloohomeCloudClient:
                 page_info = container.get("pageInfo") or {}
                 has_next = bool(page_info.get("hasNextPage"))
                 next_cursor = page_info.get("endCursor")
-                if has_next and isinstance(next_cursor, str) and next_cursor and next_cursor != cursor:
+                if (
+                    has_next
+                    and isinstance(next_cursor, str)
+                    and next_cursor
+                    and next_cursor != cursor
+                ):
                     cursor = next_cursor
                     continue
             break
@@ -1080,7 +1397,7 @@ class IgloohomeCloudClient:
         return nodes
 
     async def _fetch_device_detail(self, mongo_id: str) -> dict[str, Any] | None:
-        """Fetch detailed single-device fields (such as pairingData.firmwareVersion)."""
+        """Fetch detailed single-device fields."""
         query = self._dynamic_detail_query or _DEFAULT_DEVICE_DETAIL_QUERY
         root_field = self._dynamic_detail_root or "deviceFindById"
         cache_key = f"detail_{root_field}"
@@ -1115,7 +1432,10 @@ class IgloohomeCloudClient:
                     arg_map[a_name] = device.bluetooth_device_name
                 elif a_lower in ("_id", "id"):
                     arg_map[a_name] = device.device_id
-                elif a_lower in ("currentversion", "firmwareversion", "version") and device.firmware_version:
+                elif (
+                    a_lower in ("currentversion", "firmwareversion", "version")
+                    and device.firmware_version
+                ):
                     arg_map[a_name] = device.firmware_version
                 elif is_required:
                     unsupported_required = True
@@ -1147,14 +1467,21 @@ class IgloohomeCloudClient:
     @staticmethod
     def _extract_firmware_version(node: dict[str, Any]) -> str | None:
         """Extract installed firmware version string from a GraphQL device node."""
+        if node.get("firmwareVersion"):
+            return str(node["firmwareVersion"]).strip()
         pairing = node.get("pairingData")
         if isinstance(pairing, dict) and pairing.get("firmwareVersion"):
             return str(pairing["firmwareVersion"]).strip()
-        if node.get("firmwareVersion"):
-            return str(node["firmwareVersion"]).strip()
+        dfu_status = node.get("dfuStatus")
+        if isinstance(dfu_status, dict) and dfu_status.get("currentFwVer"):
+            return str(dfu_status["currentFwVer"]).strip()
         fw_obj = node.get("firmware")
         if isinstance(fw_obj, dict):
-            ver = fw_obj.get("currentVersion") or fw_obj.get("version") or fw_obj.get("firmwareVersion")
+            ver = (
+                fw_obj.get("currentVersion")
+                or fw_obj.get("version")
+                or fw_obj.get("firmwareVersion")
+            )
             if ver:
                 return str(ver).strip()
         dfu_obj = node.get("dfu")
@@ -1165,11 +1492,15 @@ class IgloohomeCloudClient:
     @staticmethod
     def _apply_dfu_dict(device: IgloohomeDevice, dfu_data: dict[str, Any]) -> None:
         """Apply DFU / firmware update fields onto an IgloohomeDevice."""
-        if not device.firmware_version and dfu_data.get("currentVersion"):
-            device.firmware_version = str(dfu_data["currentVersion"]).strip()
+        if not device.firmware_version:
+            cur_ver = dfu_data.get("currentVersion") or dfu_data.get("currentFwVer")
+            if cur_ver:
+                device.firmware_version = str(cur_ver).strip()
 
         latest = (
-            dfu_data.get("latestVersion")
+            dfu_data.get("newFirmwareVersion")
+            or dfu_data.get("targetFwVer")
+            or dfu_data.get("latestVersion")
             or dfu_data.get("latestFirmwareVersion")
             or dfu_data.get("targetFirmwareVersion")
             or dfu_data.get("latestFirmwareUid")
@@ -1182,7 +1513,12 @@ class IgloohomeCloudClient:
         if uid:
             device.firmware_uid = str(uid).strip()
 
-        size_val = dfu_data.get("firmwareSizeBytes") or dfu_data.get("size")
+        size_val = (
+            dfu_data.get("newFirmwareByteLength")
+            or dfu_data.get("firmwareSizeBytes")
+            or dfu_data.get("firmwareByteLength")
+            or dfu_data.get("size")
+        )
         if isinstance(size_val, (int, float)) and size_val > 0:
             device.firmware_size_bytes = int(size_val)
 
@@ -1191,7 +1527,11 @@ class IgloohomeCloudClient:
         elif is_newer_firmware_version(device.firmware_version, device.latest_firmware_version):
             device.firmware_update_available = True
 
-        if not device.firmware_update_available and device.firmware_version and not device.latest_firmware_version:
+        if (
+            not device.firmware_update_available
+            and device.firmware_version
+            and not device.latest_firmware_version
+        ):
             device.latest_firmware_version = device.firmware_version
 
     def _parse_device_node(self, node: dict[str, Any]) -> IgloohomeDevice | None:
@@ -1206,9 +1546,10 @@ class IgloohomeCloudClient:
             return None
 
         kind = str(node.get("kind") or node.get("type") or "Lock").strip()
+        sku = str(node.get("sku") or "").strip() or None
         raw_name = str(node.get("name") or node.get("deviceName") or "").strip()
-        model_name = resolve_model_name(bt_name, kind)
-        lockbox = is_lockbox_device(bt_name, raw_name, kind)
+        model_name = resolve_model_name(bt_name, kind, sku)
+        lockbox = is_lockbox_device(bt_name, raw_name, kind, sku)
 
         raw_battery = (
             node.get("batteryStatus")
@@ -1231,41 +1572,80 @@ class IgloohomeCloudClient:
         )
 
         fw_version = self._extract_firmware_version(node)
+        raw_fw = str(node.get("rawFirmwareVersion") or "").strip() or None
+        ble_adv = str(node.get("bleAdvertisementData") or "").strip() or None
 
-        last_sync = (
-            parse_iso_datetime(node.get("lastSyncActivity"))
-            or parse_iso_datetime(node.get("batteryStatusUpdateTime"))
-            or parse_iso_datetime(node.get("lastNBSyncActivity"))
-            or parse_iso_datetime(node.get("updatedAt"))
-        )
+        battery_updated_at = parse_iso_datetime(node.get("batteryStatusUpdateTime"))
+        sync_candidates = [
+            dt
+            for dt in (
+                battery_updated_at,
+                parse_iso_datetime(node.get("lastSyncActivity")),
+                parse_iso_datetime(node.get("lastBluetoothSync")),
+                parse_iso_datetime(node.get("lastNBSyncActivity")),
+                parse_iso_datetime(node.get("updatedAt")),
+            )
+            if dt is not None
+        ]
+        last_sync = max(sync_candidates) if sync_candidates else None
         last_bt_sync = parse_iso_datetime(node.get("lastBluetoothSync"))
 
         lock_status_raw = node.get("lockStatus")
-        lock_status = str(lock_status_raw).lower() if lock_status_raw is not None and lock_status_raw != "" else None
+        lock_status = (
+            str(lock_status_raw).lower()
+            if lock_status_raw is not None and lock_status_raw != ""
+            else None
+        )
 
         door_status_raw = node.get("doorStatus")
-        door_status = str(door_status_raw).lower() if door_status_raw is not None and door_status_raw != "" else None
+        door_status = (
+            str(door_status_raw).lower()
+            if door_status_raw is not None and door_status_raw != ""
+            else None
+        )
 
         is_online: bool | None = (
             bool(node["isOnline"]) if isinstance(node.get("isOnline"), bool) else None
         )
 
         linked_bridges: list[str] = []
+        bridge_conn = node.get("hasBridgeConnection")
+        if isinstance(bridge_conn, dict) and bridge_conn.get("hasBridge"):
+            b_label = str(
+                bridge_conn.get("bridgeName") or bridge_conn.get("_id") or ""
+            ).strip()
+            if b_label and b_label not in linked_bridges:
+                linked_bridges.append(b_label)
+            if is_online is None and isinstance(bridge_conn.get("isOnline"), bool):
+                is_online = bridge_conn["isOnline"]
+
         for ref_key in ("proxyRefs", "connectedDeviceRefs"):
             refs = node.get(ref_key)
             if isinstance(refs, list):
                 for r in refs:
                     if isinstance(r, dict):
-                        label = str(r.get("name") or r.get("bluetoothDeviceName") or r.get("_id") or "").strip()
+                        label = str(
+                            r.get("name")
+                            or r.get("bluetoothDeviceName")
+                            or r.get("_id")
+                            or ""
+                        ).strip()
                         if label and label not in linked_bridges:
                             linked_bridges.append(label)
-                        if is_online is None and isinstance(r.get("isOnline"), bool) and r["isOnline"]:
+                        if (
+                            is_online is None
+                            and isinstance(r.get("isOnline"), bool)
+                            and r["isOnline"]
+                        ):
                             is_online = True
 
         prop_name: str | None = None
-        props = node.get("properties")
-        if isinstance(props, list) and props and isinstance(props[0], dict):
-            prop_name = str(props[0].get("name") or "").strip() or None
+        for prop_key in ("propertyRefs", "properties"):
+            props = node.get(prop_key)
+            if isinstance(props, list) and props and isinstance(props[0], dict):
+                prop_name = str(props[0].get("name") or "").strip() or None
+                if prop_name:
+                    break
 
         device = IgloohomeDevice(
             device_id=mongo_id,
@@ -1279,9 +1659,12 @@ class IgloohomeCloudClient:
             battery_low=battery_low,
             battery_mode=battery_mode,
             is_external_battery=is_ext_battery,
+            battery_updated_at=battery_updated_at,
             firmware_version=fw_version,
+            raw_firmware_version=raw_fw,
             latest_firmware_version=fw_version,
             firmware_update_available=False,
+            ble_advertisement_data=ble_adv,
             last_sync=last_sync,
             last_bluetooth_sync=last_bt_sync,
             lock_status=lock_status,
@@ -1291,13 +1674,17 @@ class IgloohomeCloudClient:
             property_name=prop_name,
             raw_summary={
                 "bluetoothDeviceName": bt_name,
+                "sku": sku,
                 "kind": kind,
                 "model": model_name,
                 "batteryStatus": raw_battery,
-                "batteryInstalled": battery_installed,
+                "batteryStatusUpdateTime": node.get("batteryStatusUpdateTime"),
                 "firmwareVersion": fw_version,
+                "rawFirmwareVersion": raw_fw,
+                "hasDfuUpdate": node.get("hasDfuUpdate"),
+                "newFirmwareVersion": node.get("newFirmwareVersion"),
                 "lastSyncActivity": node.get("lastSyncActivity"),
-                "lastBluetoothSync": node.get("lastBluetoothSync"),
+                "updatedAt": node.get("updatedAt"),
                 "isOnline": is_online,
                 "linkedBridgesCount": len(linked_bridges),
             },
@@ -1305,11 +1692,13 @@ class IgloohomeCloudClient:
 
         # Apply inline firmware/DFU update metadata if present on the node itself
         inline_dfu: dict[str, Any] = {}
-        for sub_key in ("pairingData", "dfu", "firmware"):
+        for sub_key in ("pairingData", "dfu", "firmware", "dfuStatus"):
             sub = node.get(sub_key)
             if isinstance(sub, dict):
                 inline_dfu.update(sub)
         for top_key in (
+            "newFirmwareVersion",
+            "newFirmwareByteLength",
             "latestFirmwareVersion",
             "targetFirmwareVersion",
             "firmwareUid",
@@ -1317,7 +1706,9 @@ class IgloohomeCloudClient:
         ):
             if node.get(top_key):
                 inline_dfu[top_key] = node[top_key]
-        if isinstance(node.get("hasFirmwareUpdate"), bool):
+        if isinstance(node.get("hasDfuUpdate"), bool):
+            inline_dfu["hasUpdate"] = node["hasDfuUpdate"]
+        elif isinstance(node.get("hasFirmwareUpdate"), bool):
             inline_dfu["hasUpdate"] = node["hasFirmwareUpdate"]
         elif isinstance(node.get("firmwareUpdateAvailable"), bool):
             inline_dfu["hasUpdate"] = node["firmwareUpdateAvailable"]

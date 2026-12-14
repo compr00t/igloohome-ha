@@ -12,16 +12,22 @@ MANUFACTURER: Final = "igloohome"
 COGNITO_REGION: Final = "us-east-1"
 COGNITO_ENDPOINT: Final = f"https://cognito-idp.{COGNITO_REGION}.amazonaws.com/"
 COGNITO_USER_POOL_ID: Final = "us-east-1_750tzw7eU"
+COGNITO_MOBILE_CLIENT_ID: Final = "eaj0amp7ddd7peis11075spd0"
 COGNITO_CLIENT_IDS: Final[tuple[str, ...]] = (
-    "4n9nf9rng64t6k2au4ujttf9f0",  # iglooconnect consumer portal client
-    "6nctc2jp72cgt71l3ubm6qqflo",  # iglooaccess consumer portal client
+    COGNITO_MOBILE_CLIENT_ID,  # Official com.igloo.home mobile app client
+    "6nctc2jp72cgt71l3ubm6qqflo",  # igloohome account SRP client (fallback)
+    "4n9nf9rng64t6k2au4ujttf9f0",  # iglooconnect portal client (fallback)
 )
 
-# igloohome mobile app GraphQL cloud backend & secondary portal GraphQL
+# igloohome mobile app GraphQL cloud backend, DFU service & secondary portals
 IGLOOHOME_GRAPHQL_URL: Final = "https://api5.igloohome.co/graphql"
+IGLOOHOME_DFU_GRAPHQL_URL: Final = "https://dfu-api.igloodeveloper.co/graphql"
+IGLOOACCESS_GRAPHQL_URL: Final = "https://access-app.igloocompany.co/graphql"
 IGLOOCONNECT_GRAPHQL_URL: Final = (
     "https://4fhlntaky6.execute-api.us-east-1.amazonaws.com/production/graphql"
 )
+IGLOOHOME_USER_AGENT: Final = "igloohomeapp/android/3.1.0"
+IGLOOHOME_SIG_VERSION: Final = "IG-V2"
 
 # Config entry keys
 CONF_ACCESS_TOKEN: Final = "access_token"
@@ -30,6 +36,9 @@ CONF_REFRESH_TOKEN: Final = "refresh_token"
 CONF_TOKEN_EXPIRES_AT: Final = "token_expires_at"
 CONF_CLIENT_ID: Final = "client_id"
 CONF_USER_SUB: Final = "user_sub"
+CONF_DEVICE_UUID: Final = "device_uuid"
+CONF_SIGNING_KEY_N: Final = "signing_key_n"
+CONF_SIGNING_KEY_D: Final = "signing_key_d"
 CONF_LOCKBOX_ONLY: Final = "lockbox_only"
 CONF_SCAN_INTERVAL_MINUTES: Final = "scan_interval_minutes"
 

@@ -13,6 +13,7 @@ install_stubs_if_needed()
 
 from custom_components.igloohome_app.api import (  # noqa: E402
     IgloohomeCloudClient,
+    decode_ble_adv_hex,
     evaluate_battery,
     is_lockbox_device,
     is_newer_firmware_version,
@@ -23,6 +24,11 @@ from custom_components.igloohome_app.api import (  # noqa: E402
 from custom_components.igloohome_app.cognito import (  # noqa: E402
     CognitoAuthClient,
     CognitoTokens,
+    generate_igloohome_signing_key,
+)
+from custom_components.igloohome_app.const import (  # noqa: E402
+    IGLOOHOME_DFU_GRAPHQL_URL,
+    IGLOOHOME_GRAPHQL_URL,
 )
 
 
@@ -44,7 +50,7 @@ class _FakeGraphQLResponse:
 class _FakeGraphQLSession:
     def __init__(self, handler: Any) -> None:
         self._handler = handler
-        self.requests: list[tuple[str, dict[str, Any], str]] = []
+        self.requests: list[tuple[str, dict[str, Any], dict[str, str]]] = []
 
     def post(
         self,
@@ -55,14 +61,14 @@ class _FakeGraphQLSession:
         timeout: Any = None,
     ) -> _FakeGraphQLResponse:
         payload = json.loads(data)
-        auth = headers.get("Authorization", "")
-        self.requests.append((url, payload, auth))
-        status, resp_body = self._handler(url, payload, auth)
+        self.requests.append((url, payload, dict(headers)))
+        status, resp_body = self._handler(url, payload, headers.get("Authorization", ""))
         return _FakeGraphQLResponse(status, resp_body)
 
 
 class _StubAuthClient(CognitoAuthClient):
     def __init__(self) -> None:
+        self._client_ids = ()
         self.refresh_count = 0
 
     async def async_refresh_tokens(
@@ -71,6 +77,9 @@ class _StubAuthClient(CognitoAuthClient):
         client_id: str,
         *,
         fallback_email: str = "",
+        device_uuid: str = "",
+        signing_key_n: str = "",
+        signing_key_d: str = "",
     ) -> CognitoTokens:
         self.refresh_count += 1
         return CognitoTokens(
@@ -81,37 +90,42 @@ class _StubAuthClient(CognitoAuthClient):
             client_id=client_id,
             user_sub="sub-123",
             email=fallback_email,
+            device_uuid=device_uuid,
+            signing_key_n=signing_key_n,
+            signing_key_d=signing_key_d,
         )
 
 
 class TestIgloohomeApiAndHelpers(unittest.IsolatedAsyncioTestCase):
-    """Test Lockbox model detection, battery rules, and GraphQL queries."""
+    """Test Lockbox model detection, battery rules, IG-V2 signed GraphQL, and DFU service."""
 
     def test_lockbox_model_resolution_and_detection(self) -> None:
-        self.assertEqual(resolve_model_name("SK4X01abc123"), "Keybox 4 (Lockbox)")
+        self.assertEqual(resolve_model_name("SK4X00000001", "Lock", "SK4X"), "Keybox 4 (Lockbox)")
         self.assertEqual(resolve_model_name("IGK302def456"), "Smart Keybox 3 (Lockbox)")
         self.assertEqual(resolve_model_name("SK3E01999999"), "Keybox 3E (Lockbox)")
         self.assertEqual(resolve_model_name("EB2X01000001"), "Wi-Fi Bridge 2")
 
-        self.assertTrue(is_lockbox_device("SK4X01abc123"))
+        self.assertTrue(is_lockbox_device("SK4X00000001"))
         self.assertTrue(is_lockbox_device("IGK302def456"))
         self.assertFalse(is_lockbox_device("EB2X01000001", "Hallway Bridge", "Bridge"))
 
-    def test_battery_evaluation_thresholds(self) -> None:
-        self.assertEqual(evaluate_battery("SK4X01abc123", 88), (True, 88, False, "full"))
+    def test_battery_evaluation_thresholds_and_ble_adv_hex(self) -> None:
+        self.assertEqual(evaluate_battery("SK4X00000001", 100), (True, 100, False, "full"))
         self.assertEqual(evaluate_battery("IGK301abc123", 55), (True, 55, False, "medium"))
         self.assertEqual(evaluate_battery("IGK301abc123", 15), (True, 15, True, "low"))
         self.assertEqual(evaluate_battery("IGK301abc123", 0.86), (True, 86, False, "full"))
         self.assertEqual(evaluate_battery("EK2X01abc123", 19), (True, 19, True, "replace"))
         self.assertEqual(evaluate_battery("INB101abc123", 30), (True, 30, True, "low"))
         self.assertEqual(evaluate_battery("SW1X01abc123", 0), (False, None, None, "wired"))
-        self.assertEqual(evaluate_battery("SK4X01abc123", None), (True, None, None, "unknown"))
+        self.assertEqual(evaluate_battery("SK4X00000001", None), (True, None, None, "unknown"))
+        self.assertEqual(decode_ble_adv_hex("AAIAAQAAAAA="), "0002000100000000")
+        self.assertEqual(decode_ble_adv_hex("00020001"), "00020001")
 
     def test_firmware_comparison_and_datetime_parsing(self) -> None:
         self.assertTrue(is_newer_firmware_version("00020006", "00020008"))
         self.assertFalse(is_newer_firmware_version("00020008", "00020006"))
-        self.assertTrue(is_newer_firmware_version("v1.4.2", "v1.5.0"))
-        self.assertFalse(is_newer_firmware_version("1.5.0", "1.5.0"))
+        self.assertTrue(is_newer_firmware_version("10.01.00.17", "10.01.00.19"))
+        self.assertFalse(is_newer_firmware_version("10.01.00.17", "10.01.00.17"))
 
         dt = parse_iso_datetime("2026-12-14T15:00:00Z")
         self.assertIsNotNone(dt)
@@ -132,79 +146,49 @@ class TestIgloohomeApiAndHelpers(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("firmwareVersion", pruned_child)
         self.assertNotIn("pairingData", pruned_child)
 
-    async def test_introspection_discovery_with_dfu_firmware_update(self) -> None:
-        schema_payload = {
-            "data": {
-                "__schema": {
-                    "queryType": {
-                        "name": "Query",
-                        "fields": [
-                            {
-                                "name": "deviceConnection",
-                                "args": [{"name": "first", "type": {"kind": "SCALAR", "name": "Int"}}],
-                                "type": {"kind": "OBJECT", "name": "DeviceConnection"},
-                            },
-                            {
-                                "name": "checkFirmwareUpdate",
-                                "args": [
-                                    {
-                                        "name": "deviceId",
-                                        "type": {
-                                            "kind": "NON_NULL",
-                                            "name": None,
-                                            "ofType": {"kind": "SCALAR", "name": "String"},
-                                        },
-                                    }
-                                ],
-                                "type": {"kind": "OBJECT", "name": "FirmwareInfo"},
-                            },
-                        ],
-                    },
-                    "types": [
-                        {
-                            "kind": "OBJECT",
-                            "name": "DeviceConnection",
-                            "fields": [
-                                {"name": "edges", "type": {"kind": "LIST", "ofType": {"kind": "OBJECT", "name": "DeviceEdge"}}},
-                                {"name": "pageInfo", "type": {"kind": "OBJECT", "name": "PageInfo"}},
-                            ],
-                        },
-                        {
-                            "kind": "OBJECT",
-                            "name": "DeviceEdge",
-                            "fields": [
-                                {"name": "node", "type": {"kind": "OBJECT", "name": "Device"}},
-                            ],
-                        },
-                        {
-                            "kind": "OBJECT",
-                            "name": "Device",
-                            "fields": [
-                                {"name": "_id", "type": {"kind": "SCALAR", "name": "String"}},
-                                {"name": "name", "type": {"kind": "SCALAR", "name": "String"}},
-                                {"name": "kind", "type": {"kind": "SCALAR", "name": "String"}},
-                                {"name": "bluetoothDeviceName", "type": {"kind": "SCALAR", "name": "String"}},
-                                {"name": "batteryStatus", "type": {"kind": "SCALAR", "name": "Int"}},
-                                {"name": "lastSyncActivity", "type": {"kind": "SCALAR", "name": "String"}},
-                                {"name": "pairingData", "type": {"kind": "OBJECT", "name": "PairingData"}},
-                            ],
-                        },
-                        {
-                            "kind": "OBJECT",
-                            "name": "PairingData",
-                            "fields": [
-                                {"name": "firmwareVersion", "type": {"kind": "SCALAR", "name": "String"}},
-                            ],
-                        },
-                    ],
-                }
-            }
-        }
+    async def test_mobile_signed_api5_and_dfu_service_integration(self) -> None:
+        sk = generate_igloohome_signing_key("ha-unit-uuid")
+        dfu_has_update = False
 
         def handler(url: str, payload: dict[str, Any], auth: str) -> tuple[int, dict[str, Any]]:
             q = payload["query"]
+            if url == IGLOOHOME_DFU_GRAPHQL_URL:
+                if dfu_has_update:
+                    return 200, {
+                        "data": {
+                            "dfuData": [
+                                {
+                                    "bleDeviceName": "SK4X00000001",
+                                    "firmwareUid": "10010017",
+                                    "firmwareUidShorten": "10.01.00.17",
+                                    "hasUpdate": True,
+                                    "latestFirmwareUid": "10010019",
+                                    "latestFirmwareUidShorten": "10.01.00.19",
+                                    "firmwareByteLength": 147456,
+                                    "firmwareV2": None,
+                                }
+                            ]
+                        }
+                    }
+                return 200, {
+                    "data": {
+                        "dfuData": [
+                            {
+                                "bleDeviceName": "SK4X00000001",
+                                "firmwareUid": None,
+                                "firmwareUidShorten": "",
+                                "hasUpdate": False,
+                                "latestFirmwareUid": None,
+                                "latestFirmwareUidShorten": None,
+                                "firmwareByteLength": None,
+                                "firmwareV2": None,
+                            }
+                        ]
+                    }
+                }
+
             if "__schema" in q:
-                return 200, schema_payload
+                return 400, {"errors": [{"message": "Introspection disabled"}]}
             if "deviceConnection" in q:
                 return 200, {
                     "data": {
@@ -213,40 +197,27 @@ class TestIgloohomeApiAndHelpers(unittest.IsolatedAsyncioTestCase):
                             "edges": [
                                 {
                                     "node": {
-                                        "_id": "mongo_1",
-                                        "name": "Garden Lockbox",
+                                        "_id": "mongo_sk4x_test",
+                                        "bluetoothDeviceName": "SK4X00000001",
+                                        "name": "Keybox",
                                         "kind": "Lock",
-                                        "bluetoothDeviceName": "SK4X01abc123",
-                                        "batteryStatus": 78,
-                                        "lastSyncActivity": "2026-12-14T14:30:00Z",
-                                        "pairingData": {"firmwareVersion": "00020006"},
+                                        "sku": "SK4X",
+                                        "isRemoved": False,
+                                        "batteryStatus": 100,
+                                        "batteryStatusUpdateTime": "2026-12-14T14:52:34.847Z",
+                                        "lastSyncActivity": "2026-11-13T14:02:34.000Z",
+                                        "firmwareVersion": "10.01.00.17",
+                                        "rawFirmwareVersion": "10010017",
+                                        "bleAdvertisementData": "AAIAAQAAAAA=",
+                                        "updatedAt": "2026-12-14T14:53:55.679Z",
                                     }
-                                },
-                                {
-                                    "node": {
-                                        "_id": "mongo_bridge",
-                                        "name": "Hallway Bridge",
-                                        "kind": "Bridge",
-                                        "bluetoothDeviceName": "EB2X01000001",
-                                        "batteryStatus": None,
-                                    }
-                                },
+                                }
                             ],
                         }
                     }
                 }
-            if "checkFirmwareUpdate" in q:
-                return 200, {
-                    "data": {
-                        "checkFirmwareUpdate": {
-                            "hasUpdate": True,
-                            "currentVersion": "00020006",
-                            "latestVersion": "00020008",
-                            "firmwareUid": "fw_sk4_00020008",
-                            "firmwareSizeBytes": 131072,
-                        }
-                    }
-                }
+            if "userAppSessionDeleteOne" in q:
+                return 200, {"data": {"userAppSessionDeleteOne": {"__typename": "Payload"}}}
             return 400, {"errors": [{"message": "Unexpected query"}]}
 
         session = _FakeGraphQLSession(handler)
@@ -256,7 +227,11 @@ class TestIgloohomeApiAndHelpers(unittest.IsolatedAsyncioTestCase):
             id_token="valid-id",
             refresh_token="ref-1",
             expires_at=time.time() + 3600,
-            client_id="cid",
+            client_id="eaj0amp7ddd7peis11075spd0",
+            email="user@example.com",
+            device_uuid=sk.device_uuid,
+            signing_key_n=sk.modulus_hex,
+            signing_key_d=sk.private_exponent_hex,
         )
         client = IgloohomeCloudClient(
             session,  # type: ignore[arg-type]
@@ -266,18 +241,40 @@ class TestIgloohomeApiAndHelpers(unittest.IsolatedAsyncioTestCase):
             tokens=tokens,
         )
 
-        only_lockbox = await client.async_fetch_devices(lockbox_only=True)
-        self.assertEqual(list(only_lockbox.keys()), ["SK4X01abc123"])
-        lb = only_lockbox["SK4X01abc123"]
-        self.assertEqual(lb.display_name, "Garden Lockbox")
-        self.assertEqual(lb.model_name, "Keybox 4 (Lockbox)")
-        self.assertEqual(lb.battery_level, 78)
-        self.assertFalse(lb.battery_low)
-        self.assertEqual(lb.firmware_version, "00020006")
-        self.assertEqual(lb.latest_firmware_version, "00020008")
-        self.assertTrue(lb.firmware_update_available)
-        self.assertEqual(lb.firmware_uid, "fw_sk4_00020008")
-        self.assertEqual(lb.firmware_size_bytes, 131072)
+        # 1. Up-to-date Lockbox
+        devices = await client.async_fetch_devices()
+        kb = devices["SK4X00000001"]
+        self.assertEqual(kb.display_name, "Keybox")
+        self.assertEqual(kb.model_name, "Keybox 4 (Lockbox)")
+        self.assertEqual(kb.battery_level, 100)
+        self.assertEqual(kb.firmware_version, "10.01.00.17")
+        self.assertEqual(kb.latest_firmware_version, "10.01.00.17")
+        self.assertFalse(kb.firmware_update_available)
+        assert kb.last_sync is not None
+        self.assertEqual(kb.last_sync.month, 12)  # Uses most recent timestamp (Dec, not Nov!)
+
+        # Verify api5 requests included IG-V2 signature headers
+        api5_headers = [h for u, _, h in session.requests if u == IGLOOHOME_GRAPHQL_URL][0]
+        self.assertEqual(api5_headers["x-ig-sig-version"], "IG-V2")
+        self.assertEqual(api5_headers["x-ig-signature-key-id"], "ha-unit-uuid")
+        self.assertIn("x-ig-signature", api5_headers)
+
+        # Verify DFU service received uppercase hex BLE adv data
+        dfu_payload = [p for u, p, _ in session.requests if u == IGLOOHOME_DFU_GRAPHQL_URL][0]
+        self.assertEqual(
+            dfu_payload["variables"]["versionInfoArray"][0]["bleAdvDataHex"],
+            "0002000100000000",
+        )
+
+        # 2. Simulate new firmware available on DFU service
+        dfu_has_update = True
+        updated = await client.async_fetch_devices()
+        kb_upd = updated["SK4X00000001"]
+        self.assertTrue(kb_upd.firmware_update_available)
+        self.assertEqual(kb_upd.latest_firmware_version, "10.01.00.19")
+        self.assertEqual(kb_upd.firmware_size_bytes, 147456)
+
+        await client.async_delete_app_session()
 
     async def test_no_introspection_field_pruning_detail_lookup_and_401_refresh(self) -> None:
         saved_tokens: list[CognitoTokens] = []
@@ -290,11 +287,11 @@ class TestIgloohomeApiAndHelpers(unittest.IsolatedAsyncioTestCase):
             if "__schema" in q:
                 return 400, {"errors": [{"message": "GraphQL introspection is not allowed"}]}
 
-            if "isExternalBatteryLevel" in q:
+            if "otaFailureStatus" in q:
                 return 400, {
                     "errors": [
                         {
-                            "message": 'Cannot query field "isExternalBatteryLevel" on type "V1_Device".'
+                            "message": 'Cannot query field "otaFailureStatus" on type "Device".'
                         }
                     ]
                 }
@@ -313,7 +310,7 @@ class TestIgloohomeApiAndHelpers(unittest.IsolatedAsyncioTestCase):
                                         "bluetoothDeviceName": "IGK301fedcba",
                                         "batteryStatus": 16,
                                         "lastSyncActivity": "2026-12-14T10:00:00Z",
-                                        "pairingData": None,
+                                        "firmwareVersion": None,
                                     }
                                 }
                             ],
@@ -328,7 +325,7 @@ class TestIgloohomeApiAndHelpers(unittest.IsolatedAsyncioTestCase):
                             "_id": "mongo_igk3",
                             "bluetoothDeviceName": "IGK301fedcba",
                             "lastBluetoothSync": "2026-12-14T09:59:00Z",
-                            "pairingData": {"firmwareVersion": "1.2.4"},
+                            "firmwareVersion": "1.2.4",
                         }
                     }
                 }
@@ -341,15 +338,16 @@ class TestIgloohomeApiAndHelpers(unittest.IsolatedAsyncioTestCase):
             access_token="expired-access",
             id_token="expired-access",
             refresh_token="ref-token",
-            expires_at=time.time() + 3600,  # Forces server-side 401 path
+            expires_at=time.time() + 3600,
             client_id="cid",
         )
         client = IgloohomeCloudClient(
             session,  # type: ignore[arg-type]
             auth,
-            username="user@example.com",
-            password="pw",
+            username="",
+            password="",
             tokens=initial_tokens,
+            dfu_graphql_url=None,
             on_token_update=saved_tokens.append,
         )
 

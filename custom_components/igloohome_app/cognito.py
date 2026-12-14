@@ -1,4 +1,4 @@
-"""Async AWS Cognito authentication client for igloohome consumer accounts."""
+"""Async AWS Cognito authentication and session-signing client for igloohome."""
 
 from __future__ import annotations
 
@@ -13,13 +13,17 @@ import logging
 import secrets
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
 
 from .const import (
     COGNITO_CLIENT_IDS,
     COGNITO_ENDPOINT,
+    COGNITO_MOBILE_CLIENT_ID,
     COGNITO_USER_POOL_ID,
+    IGLOOHOME_SIG_VERSION,
+    IGLOOHOME_USER_AGENT,
     TOKEN_EXPIRY_MARGIN_SECONDS,
 )
 
@@ -47,6 +51,38 @@ _SRP_N_HEX = (
 _SRP_N = int(_SRP_N_HEX, 16)
 _SRP_G = 2
 _INFO_BITS = b"Caldera Derived Key"
+
+# ASN.1 DER constants for RSA-1024 X.509 SubjectPublicKeyInfo & PKCS#1 v1.5 SHA-512
+_RSA_EXPONENT = 65537
+_RSA_ALGORITHM_ID_DER = bytes.fromhex("300d06092a864886f70d0101010500")
+_SHA512_DIGEST_INFO_PREFIX = bytes.fromhex("3051300d060960864801650304020305000440")
+_SMALL_PRIMES = (
+    3,
+    5,
+    7,
+    11,
+    13,
+    17,
+    19,
+    23,
+    29,
+    31,
+    37,
+    41,
+    43,
+    47,
+    53,
+    59,
+    61,
+    67,
+    71,
+    73,
+    79,
+    83,
+    89,
+    97,
+)
+_MR_WITNESSES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
 
 _WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 _MONTHS = (
@@ -84,6 +120,20 @@ class IgloohomeUserNotFoundError(IgloohomeAuthError):
     """Raised when Cognito reports UserNotFoundException (e.g. pre-migration user)."""
 
 
+class IgloohomeClientRejectedError(IgloohomeAuthError):
+    """Raised when a specific Cognito App Client or PreAuth Lambda rejects the flow."""
+
+
+@dataclass(slots=True)
+class IgloohomeSigningKey:
+    """Session keypair registered in Cognito ClientMetadata for IG-V2 request signing."""
+
+    device_uuid: str
+    modulus_hex: str
+    private_exponent_hex: str
+    public_key_pem: str
+
+
 class IgloohomeMfaRequired(IgloohomeError):
     """Raised when AWS Cognito requires a second-factor verification code."""
 
@@ -93,6 +143,7 @@ class IgloohomeMfaRequired(IgloohomeError):
         session: str,
         challenge_parameters: dict[str, Any],
         client_id: str,
+        signing_key: IgloohomeSigningKey | None = None,
     ) -> None:
         """Initialize MFA challenge exception."""
         super().__init__(f"MFA challenge required: {challenge_name}")
@@ -100,6 +151,170 @@ class IgloohomeMfaRequired(IgloohomeError):
         self.session = session
         self.challenge_parameters = challenge_parameters
         self.client_id = client_id
+        self.signing_key = signing_key
+
+
+def _is_probable_prime(candidate: int) -> bool:
+    """Perform trial division and 12-round Miller-Rabin primality check."""
+    if candidate < 2 or candidate % 2 == 0:
+        return candidate == 2
+    for sp in _SMALL_PRIMES:
+        if candidate % sp == 0:
+            return candidate == sp
+
+    d_val = candidate - 1
+    rounds = 0
+    while d_val % 2 == 0:
+        d_val //= 2
+        rounds += 1
+
+    for witness in _MR_WITNESSES:
+        x_val = pow(witness, d_val, candidate)
+        if x_val == 1 or x_val == candidate - 1:
+            continue
+        for _ in range(rounds - 1):
+            x_val = pow(x_val, 2, candidate)
+            if x_val == candidate - 1:
+                break
+        else:
+            return False
+    return True
+
+
+def _generate_prime(bits: int) -> int:
+    """Generate a random odd probable prime with the exact requested bit length."""
+    while True:
+        cand = secrets.randbits(bits) | (1 << (bits - 1)) | 1
+        if _is_probable_prime(cand):
+            return cand
+
+
+def _der_encode_length(length: int) -> bytes:
+    """Encode an ASN.1 DER length prefix."""
+    if length < 0x80:
+        return bytes([length])
+    len_bytes = length.to_bytes((length.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(len_bytes)]) + len_bytes
+
+
+def _der_encode_tlv(tag: int, content: bytes) -> bytes:
+    """Encode an ASN.1 DER tag-length-value element."""
+    return bytes([tag]) + _der_encode_length(len(content)) + content
+
+
+def _der_encode_integer(value: int) -> bytes:
+    """Encode a non-negative integer as ASN.1 DER INTEGER."""
+    raw = value.to_bytes(max(1, (value.bit_length() + 7) // 8), "big")
+    if raw[0] & 0x80:
+        raw = b"\x00" + raw
+    return _der_encode_tlv(0x02, raw)
+
+
+def generate_igloohome_signing_key(
+    device_uuid: str | None = None,
+) -> IgloohomeSigningKey:
+    """Generate a 1024-bit RSA keypair and X.509 SPKI PEM matching the mobile app."""
+    resolved_uuid = (device_uuid or "").strip() or f"ha-{secrets.token_hex(8)}"
+    while True:
+        p_prime = _generate_prime(512)
+        q_prime = _generate_prime(512)
+        modulus = p_prime * q_prime
+        if p_prime != q_prime and modulus.bit_length() == 1024:
+            phi = (p_prime - 1) * (q_prime - 1)
+            if phi % _RSA_EXPONENT != 0:
+                priv_exp = pow(_RSA_EXPONENT, -1, phi)
+                break
+
+    pkcs1_pub = _der_encode_tlv(
+        0x30, _der_encode_integer(modulus) + _der_encode_integer(_RSA_EXPONENT)
+    )
+    spki_der = _der_encode_tlv(
+        0x30, _RSA_ALGORITHM_ID_DER + _der_encode_tlv(0x03, b"\x00" + pkcs1_pub)
+    )
+    b64_spki = base64.b64encode(spki_der).decode("ascii")
+    pem = f"-----BEGIN PUBLIC KEY-----\n{b64_spki}\n-----END PUBLIC KEY-----"
+
+    return IgloohomeSigningKey(
+        device_uuid=resolved_uuid,
+        modulus_hex=format(modulus, "x"),
+        private_exponent_hex=format(priv_exp, "x"),
+        public_key_pem=pem,
+    )
+
+
+def sign_rsassa_pkcs1_v15_sha512(
+    message: bytes,
+    modulus_hex: str,
+    private_exponent_hex: str,
+) -> str:
+    """Compute Base64(SHA512withRSA) signature using pure-Python PKCS#1 v1.5."""
+    modulus = int(modulus_hex, 16)
+    priv_exp = int(private_exponent_hex, 16)
+    key_bytes = (modulus.bit_length() + 7) // 8
+    digest_info = _SHA512_DIGEST_INFO_PREFIX + hashlib.sha512(message).digest()
+    pad_len = key_bytes - 3 - len(digest_info)
+    if pad_len < 8:
+        raise IgloohomeAuthError("RSA signing key modulus is too short for SHA-512")
+
+    encoded_msg = b"\x00\x01" + (b"\xff" * pad_len) + b"\x00" + digest_info
+    sig_int = pow(int.from_bytes(encoded_msg, "big"), priv_exp, modulus)
+    sig_bytes = sig_int.to_bytes(key_bytes, "big")
+    return base64.b64encode(sig_bytes).decode("ascii")
+
+
+def build_igloohome_signed_headers(
+    *,
+    method: str,
+    url: str,
+    body_text: str,
+    bearer_token: str,
+    device_uuid: str,
+    modulus_hex: str,
+    private_exponent_hex: str,
+    user_agent: str = IGLOOHOME_USER_AGENT,
+    timestamp: str | None = None,
+) -> dict[str, str]:
+    """Build authenticated + IG-V2 signed HTTP headers for api5.igloohome.co."""
+    auth_header = f"Bearer {bearer_token}"
+    headers: dict[str, str] = {
+        "Authorization": auth_header,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": user_agent,
+    }
+    if not (device_uuid and modulus_hex and private_exponent_hex):
+        return headers
+
+    parsed = urlsplit(url)
+    path = parsed.path or "/"
+    query_str = parsed.query or ""
+    ts_str = timestamp or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    body_hash = hashlib.sha256(body_text.encode("utf-8")).hexdigest()
+    canonical_headers = f"authorization:{auth_header}\nhost:\nuser-agent:{user_agent}\n"
+    canonical_request = "\n".join(
+        [
+            method.upper(),
+            path,
+            query_str,
+            canonical_headers,
+            "authorization;host;user-agent",
+            body_hash,
+        ]
+    )
+    canonical_hash = hashlib.sha256(canonical_request.encode("utf-8")).hexdigest()
+    string_to_sign = "\n".join([IGLOOHOME_SIG_VERSION, ts_str, canonical_hash])
+    signature_b64 = sign_rsassa_pkcs1_v15_sha512(
+        string_to_sign.encode("utf-8"),
+        modulus_hex=modulus_hex,
+        private_exponent_hex=private_exponent_hex,
+    )
+
+    headers["x-ig-sig-version"] = IGLOOHOME_SIG_VERSION
+    headers["x-ig-ts"] = ts_str
+    headers["x-ig-signature-key-id"] = device_uuid
+    headers["x-ig-signature"] = signature_b64
+    return headers
 
 
 def decode_jwt_payload(token: str) -> dict[str, Any]:
@@ -219,9 +434,30 @@ def compute_srp_claim_signature(
     return base64.b64encode(sig).decode("ascii")
 
 
+def _build_mobile_client_metadata(
+    username: str,
+    signing_key: IgloohomeSigningKey | None,
+) -> dict[str, str]:
+    """Build Cognito ClientMetadata payload registering the session signing key."""
+    if signing_key is None:
+        return {"email": username}
+    return {
+        "uuid": signing_key.device_uuid,
+        "osVersion": "14",
+        "model": "HomeAssistant",
+        "manufacturer": "HomeAssistant",
+        "fcmToken": "",
+        "fcmId": "",
+        "publicKey": signing_key.public_key_pem,
+        "language": "en",
+        "email": username,
+        "platform": "Android",
+    }
+
+
 @dataclass(slots=True)
 class CognitoTokens:
-    """Container for AWS Cognito session tokens."""
+    """Container for AWS Cognito session tokens and IG-V2 request signing keys."""
 
     access_token: str
     id_token: str
@@ -231,6 +467,14 @@ class CognitoTokens:
     user_sub: str = ""
     username: str = ""
     email: str = ""
+    device_uuid: str = ""
+    signing_key_n: str = ""
+    signing_key_d: str = ""
+
+    @property
+    def has_signing_key(self) -> bool:
+        """Return True if a mobile IG-V2 session signing keypair is attached."""
+        return bool(self.device_uuid and self.signing_key_n and self.signing_key_d)
 
     def is_expired(self, margin_seconds: int = TOKEN_EXPIRY_MARGIN_SECONDS) -> bool:
         """Return True if the access token is expired or within safety margin."""
@@ -243,6 +487,9 @@ class CognitoTokens:
         client_id: str,
         fallback_refresh_token: str = "",
         fallback_email: str = "",
+        device_uuid: str = "",
+        signing_key_n: str = "",
+        signing_key_d: str = "",
     ) -> CognitoTokens:
         """Build CognitoTokens from Cognito's AuthenticationResult payload."""
         access_token = auth_result.get("AccessToken", "")
@@ -278,6 +525,9 @@ class CognitoTokens:
             user_sub=user_sub,
             username=username,
             email=email,
+            device_uuid=device_uuid,
+            signing_key_n=signing_key_n,
+            signing_key_d=signing_key_d,
         )
 
 
@@ -296,7 +546,7 @@ class CognitoAuthClient:
         self._session = session
         self._user_pool_id = user_pool_id
         self._endpoint = endpoint
-        self._client_ids = client_ids
+        self._client_ids = tuple(client_ids)
 
     @property
     def _pool_name(self) -> str:
@@ -327,8 +577,19 @@ class CognitoAuthClient:
                 if resp.status >= 400:
                     err_type = str(data.get("__type", "")).split("#")[-1]
                     message = str(data.get("message") or data.get("Message") or err_type)
+                    _LOGGER.warning(
+                        "Cognito %s failed with %s: %s",
+                        target,
+                        err_type or resp.status,
+                        message,
+                    )
                     if err_type == "UserNotFoundException":
                         raise IgloohomeUserNotFoundError(message)
+                    if err_type in {
+                        "UserLambdaValidationException",
+                        "ResourceNotFoundException",
+                    }:
+                        raise IgloohomeClientRejectedError(f"{err_type}: {message}")
                     if err_type in {
                         "NotAuthorizedException",
                         "UserNotConfirmedException",
@@ -336,7 +597,7 @@ class CognitoAuthClient:
                         "CodeMismatchException",
                         "ExpiredCodeException",
                     }:
-                        raise IgloohomeAuthError(message)
+                        raise IgloohomeAuthError(f"{err_type}: {message}")
                     if err_type == "InvalidParameterException":
                         raise ValueError(message)
                     raise IgloohomeConnectionError(
@@ -354,8 +615,9 @@ class CognitoAuthClient:
         password: str,
         *,
         preferred_client_id: str | None = None,
+        device_uuid: str | None = None,
     ) -> CognitoTokens:
-        """Authenticate with igloohome credentials via SRP6a (with password-auth fallback)."""
+        """Authenticate with igloohome credentials and register an IG-V2 session key."""
         clean_username = username.strip()
         candidates = (
             (preferred_client_id,)
@@ -367,9 +629,38 @@ class CognitoAuthClient:
         for client_id in candidates:
             if not client_id:
                 continue
+
+            # Official mobile app client uses USER_PASSWORD_AUTH + RSA publicKey metadata
+            if client_id == COGNITO_MOBILE_CLIENT_ID:
+                signing_key = await asyncio.to_thread(
+                    generate_igloohome_signing_key, device_uuid
+                )
+                try:
+                    return await self._login_password(
+                        clean_username,
+                        password,
+                        client_id,
+                        signing_key=signing_key,
+                    )
+                except (
+                    ValueError,
+                    IgloohomeUserNotFoundError,
+                    IgloohomeClientRejectedError,
+                ) as pw_err:
+                    last_err = pw_err
+                    continue
+                except IgloohomeMfaRequired:
+                    raise
+                except IgloohomeAuthError:
+                    raise
+
             try:
                 return await self._login_srp(clean_username, password, client_id)
-            except (ValueError, IgloohomeUserNotFoundError) as srp_fallback_err:
+            except (
+                ValueError,
+                IgloohomeUserNotFoundError,
+                IgloohomeClientRejectedError,
+            ) as srp_fallback_err:
                 _LOGGER.debug(
                     "SRP flow fallback on client %s (%s); trying USER_PASSWORD_AUTH",
                     client_id,
@@ -377,13 +668,16 @@ class CognitoAuthClient:
                 )
                 try:
                     return await self._login_password(clean_username, password, client_id)
-                except ValueError as pw_err:
+                except (
+                    ValueError,
+                    IgloohomeUserNotFoundError,
+                    IgloohomeClientRejectedError,
+                ) as pw_err:
                     last_err = pw_err
                     continue
-            except IgloohomeAuthError:
-                # Immediately surface invalid credentials without retrying another client
-                raise
             except IgloohomeMfaRequired:
+                raise
+            except IgloohomeAuthError:
                 raise
 
         raise IgloohomeAuthError(
@@ -476,6 +770,8 @@ class CognitoAuthClient:
         username: str,
         password: str,
         client_id: str,
+        *,
+        signing_key: IgloohomeSigningKey | None = None,
     ) -> CognitoTokens:
         """Perform direct USER_PASSWORD_AUTH flow against Cognito."""
         resp = await self._cognito_request(
@@ -487,12 +783,14 @@ class CognitoAuthClient:
                     "USERNAME": username,
                     "PASSWORD": password,
                 },
+                "ClientMetadata": _build_mobile_client_metadata(username, signing_key),
             },
         )
         return self._finalize_auth_response(
             resp,
             client_id=client_id,
             fallback_email=username,
+            signing_key=signing_key,
         )
 
     def _finalize_auth_response(
@@ -501,6 +799,7 @@ class CognitoAuthClient:
         *,
         client_id: str,
         fallback_email: str,
+        signing_key: IgloohomeSigningKey | None = None,
     ) -> CognitoTokens:
         """Parse AuthenticationResult or raise IgloohomeMfaRequired."""
         if "AuthenticationResult" in resp:
@@ -508,6 +807,9 @@ class CognitoAuthClient:
                 resp["AuthenticationResult"],
                 client_id=client_id,
                 fallback_email=fallback_email,
+                device_uuid=signing_key.device_uuid if signing_key else "",
+                signing_key_n=signing_key.modulus_hex if signing_key else "",
+                signing_key_d=signing_key.private_exponent_hex if signing_key else "",
             )
 
         challenge_name = resp.get("ChallengeName", "")
@@ -517,6 +819,7 @@ class CognitoAuthClient:
                 session=resp.get("Session", ""),
                 challenge_parameters=resp.get("ChallengeParameters") or {},
                 client_id=client_id,
+                signing_key=signing_key,
             )
 
         raise IgloohomeAuthError(
@@ -532,6 +835,7 @@ class CognitoAuthClient:
         code: str,
         client_id: str,
         fallback_email: str = "",
+        signing_key: IgloohomeSigningKey | None = None,
     ) -> CognitoTokens:
         """Complete an SMS, Authenticator App, or Email OTP MFA challenge."""
         answer_key_map = {
@@ -546,22 +850,26 @@ class CognitoAuthClient:
             or fallback_email
         )
 
-        resp = await self._cognito_request(
-            "RespondToAuthChallenge",
-            {
-                "ChallengeName": challenge_name,
-                "ClientId": client_id,
-                "Session": session,
-                "ChallengeResponses": {
-                    "USERNAME": resolved_username,
-                    answer_key: code.strip(),
-                },
+        payload: dict[str, Any] = {
+            "ChallengeName": challenge_name,
+            "ClientId": client_id,
+            "Session": session,
+            "ChallengeResponses": {
+                "USERNAME": resolved_username,
+                answer_key: code.strip(),
             },
-        )
+        }
+        if signing_key is not None or fallback_email:
+            payload["ClientMetadata"] = _build_mobile_client_metadata(
+                fallback_email or resolved_username, signing_key
+            )
+
+        resp = await self._cognito_request("RespondToAuthChallenge", payload)
         return self._finalize_auth_response(
             resp,
             client_id=client_id,
             fallback_email=fallback_email,
+            signing_key=signing_key,
         )
 
     async def async_refresh_tokens(
@@ -570,6 +878,9 @@ class CognitoAuthClient:
         client_id: str,
         *,
         fallback_email: str = "",
+        device_uuid: str = "",
+        signing_key_n: str = "",
+        signing_key_d: str = "",
     ) -> CognitoTokens:
         """Refresh access and ID tokens using a stored Cognito refresh token."""
         if not refresh_token:
@@ -593,4 +904,7 @@ class CognitoAuthClient:
             client_id=client_id or self._client_ids[0],
             fallback_refresh_token=refresh_token,
             fallback_email=fallback_email,
+            device_uuid=device_uuid,
+            signing_key_n=signing_key_n,
+            signing_key_d=signing_key_d,
         )
