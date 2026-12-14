@@ -1,0 +1,103 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Sign in to igloohome",
+        "description": "Enter the email address (or username) and password you use in the igloohome mobile app. No developer API subscription is required.",
+        "data": {
+          "username": "Email or Username",
+          "password": "Password",
+          "lockbox_only": "Only import Lockbox / Keybox devices"
+        }
+      },
+      "mfa": {
+        "title": "Two-Factor Verification",
+        "description": "Enter the verification code sent for {username}.",
+        "data": {
+          "mfa_code": "Verification Code"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Reauthenticate igloohome Account",
+        "description": "Your igloohome session needs to be refreshed. Enter your mobile app credentials.",
+        "data": {
+          "username": "Email or Username",
+          "password": "Password"
+        }
+      },
+      "reconfigure": {
+        "title": "Update igloohome Credentials",
+        "description": "Update your igloohome mobile app login credentials or device filter.",
+        "data": {
+          "username": "Email or Username",
+          "password": "Password",
+          "lockbox_only": "Only import Lockbox / Keybox devices"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Unable to connect to the igloohome cloud service. Please check your network and try again.",
+      "invalid_auth": "Invalid email/username or password.",
+      "invalid_mfa_code": "Invalid or expired verification code.",
+      "unknown": "An unexpected error occurred."
+    },
+    "abort": {
+      "already_configured": "This igloohome account is already configured.",
+      "reauth_successful": "Re-authentication was successful.",
+      "reconfigure_successful": "Configuration updated successfully.",
+      "wrong_account": "Please sign in with the same igloohome account originally configured for this entry."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "igloohome Options",
+        "description": "Configure how often Home Assistant polls your synced Lockbox telemetry from the igloohome cloud.",
+        "data": {
+          "scan_interval_minutes": "Cloud polling interval (minutes)",
+          "lockbox_only": "Only import Lockbox / Keybox devices"
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "battery": {
+        "name": "Battery"
+      },
+      "firmware_version": {
+        "name": "Firmware version"
+      },
+      "last_sync": {
+        "name": "Last cloud sync"
+      },
+      "last_bluetooth_sync": {
+        "name": "Last Bluetooth sync"
+      },
+      "lock_status": {
+        "name": "Lock status"
+      }
+    },
+    "binary_sensor": {
+      "battery_low": {
+        "name": "Low battery"
+      },
+      "firmware_update_available": {
+        "name": "Firmware update available"
+      },
+      "cloud_online": {
+        "name": "Cloud connectivity"
+      }
+    },
+    "update": {
+      "firmware": {
+        "name": "Firmware"
+      }
+    },
+    "button": {
+      "refresh_cloud": {
+        "name": "Refresh cloud data"
+      }
+    }
+  }
+}

@@ -1,0 +1,18 @@
+[project]
+name = "igloohome-ha"
+version = "1.0.0"
+description = "Home Assistant HACS integration for igloohome Lockbox & smart locks using mobile app credentials"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]

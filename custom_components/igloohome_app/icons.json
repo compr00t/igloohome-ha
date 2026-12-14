@@ -1,0 +1,42 @@
+{
+  "entity": {
+    "sensor": {
+      "battery": {
+        "default": "mdi:battery"
+      },
+      "firmware_version": {
+        "default": "mdi:chip"
+      },
+      "last_sync": {
+        "default": "mdi:clock-check-outline"
+      },
+      "last_bluetooth_sync": {
+        "default": "mdi:bluetooth-connect"
+      },
+      "lock_status": {
+        "default": "mdi:lock-outline"
+      }
+    },
+    "binary_sensor": {
+      "battery_low": {
+        "default": "mdi:battery-alert"
+      },
+      "firmware_update_available": {
+        "default": "mdi:package-up"
+      },
+      "cloud_online": {
+        "default": "mdi:cloud-check-outline"
+      }
+    },
+    "update": {
+      "firmware": {
+        "default": "mdi:cellphone-arrow-down"
+      }
+    },
+    "button": {
+      "refresh_cloud": {
+        "default": "mdi:cloud-refresh"
+      }
+    }
+  }
+}

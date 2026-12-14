@@ -1,0 +1,103 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Bei igloohome anmelden",
+        "description": "Gib die E-Mail-Adresse (oder den Benutzernamen) und das Passwort ein, die du in der igloohome Mobile-App verwendest. Es ist kein kostenpflichtiges Entwickler-API-Abo erforderlich.",
+        "data": {
+          "username": "E-Mail oder Benutzername",
+          "password": "Passwort",
+          "lockbox_only": "Nur Lockbox- / Keybox-Geräte importieren"
+        }
+      },
+      "mfa": {
+        "title": "Zwei-Faktor-Bestätigung",
+        "description": "Gib den Bestätigungscode für {username} ein.",
+        "data": {
+          "mfa_code": "Bestätigungscode"
+        }
+      },
+      "reauth_confirm": {
+        "title": "igloohome-Konto erneut authentifizieren",
+        "description": "Deine igloohome-Sitzung muss erneuert werden. Bitte gib deine App-Zugangsdaten ein.",
+        "data": {
+          "username": "E-Mail oder Benutzername",
+          "password": "Passwort"
+        }
+      },
+      "reconfigure": {
+        "title": "igloohome-Zugangsdaten aktualisieren",
+        "description": "Aktualisiere deine igloohome App-Zugangsdaten oder den Gerätefilter.",
+        "data": {
+          "username": "E-Mail oder Benutzername",
+          "password": "Passwort",
+          "lockbox_only": "Nur Lockbox- / Keybox-Geräte importieren"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Verbindung zur igloohome-Cloud fehlgeschlagen. Bitte überprüfe deine Netzwerkverbindung.",
+      "invalid_auth": "Ungültige E-Mail-Adresse / Benutzername oder falsches Passwort.",
+      "invalid_mfa_code": "Ungültiger oder abgelaufener Bestätigungscode.",
+      "unknown": "Ein unerwarteter Fehler ist aufgetreten."
+    },
+    "abort": {
+      "already_configured": "Dieses igloohome-Konto ist bereits eingerichtet.",
+      "reauth_successful": "Erneute Authentifizierung erfolgreich.",
+      "reconfigure_successful": "Konfiguration erfolgreich aktualisiert.",
+      "wrong_account": "Bitte melde dich mit demselben igloohome-Konto an, das ursprünglich eingerichtet wurde."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "igloohome-Optionen",
+        "description": "Lege fest, wie oft Home Assistant die synchronisierten Lockbox-Daten aus der igloohome-Cloud abruft.",
+        "data": {
+          "scan_interval_minutes": "Abfrageintervall (Minuten)",
+          "lockbox_only": "Nur Lockbox- / Keybox-Geräte importieren"
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "battery": {
+        "name": "Batterie"
+      },
+      "firmware_version": {
+        "name": "Firmware-Version"
+      },
+      "last_sync": {
+        "name": "Letzte Cloud-Synchronisierung"
+      },
+      "last_bluetooth_sync": {
+        "name": "Letzte Bluetooth-Synchronisierung"
+      },
+      "lock_status": {
+        "name": "Schlossstatus"
+      }
+    },
+    "binary_sensor": {
+      "battery_low": {
+        "name": "Batterie schwach"
+      },
+      "firmware_update_available": {
+        "name": "Firmware-Update verfügbar"
+      },
+      "cloud_online": {
+        "name": "Cloud-Verbindung"
+      }
+    },
+    "update": {
+      "firmware": {
+        "name": "Firmware"
+      }
+    },
+    "button": {
+      "refresh_cloud": {
+        "name": "Cloud-Daten aktualisieren"
+      }
+    }
+  }
+}
