@@ -288,7 +288,39 @@ def install_stubs_if_needed() -> None:
     ha_ce.FakeAbortFlow = FakeAbortFlow
 
     # homeassistant.helpers
-    _mk_mod("homeassistant.helpers")
+    ha_helpers = _mk_mod("homeassistant.helpers")
+
+    ha_er = _mk_mod("homeassistant.helpers.entity_registry")
+
+    @dataclass
+    class FakeRegistryEntry:
+        entity_id: str
+        unique_id: str
+        config_entry_id: str
+
+    class FakeEntityRegistry:
+        def __init__(self) -> None:
+            self.entries: dict[str, FakeRegistryEntry] = {}
+
+        def async_remove(self, entity_id: str) -> None:
+            self.entries.pop(entity_id, None)
+
+    def _async_get_er(hass: Any) -> FakeEntityRegistry:
+        if not hasattr(hass, "_entity_registry"):
+            hass._entity_registry = FakeEntityRegistry()
+        return hass._entity_registry
+
+    def _async_entries_for_config_entry(
+        registry: FakeEntityRegistry, config_entry_id: str
+    ) -> list[FakeRegistryEntry]:
+        return [
+            e for e in list(registry.entries.values()) if e.config_entry_id == config_entry_id
+        ]
+
+    ha_er.FakeRegistryEntry = FakeRegistryEntry
+    ha_er.async_get = _async_get_er
+    ha_er.async_entries_for_config_entry = _async_entries_for_config_entry
+    ha_helpers.entity_registry = ha_er
 
     ha_aio = _mk_mod("homeassistant.helpers.aiohttp_client")
     ha_aio.async_get_clientsession = lambda hass: getattr(hass, "_session", None)

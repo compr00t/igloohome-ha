@@ -242,8 +242,31 @@ class TestConfigFlowAndPlatforms(unittest.IsolatedAsyncioTestCase):
             "custom_components.igloohome_app.coordinator.IgloohomeCloudClient.async_fetch_devices",
             side_effect=_mock_fetch,
         ):
+            # Seed deprecated legacy entities to verify automatic cleanup on setup
+            from homeassistant.helpers import entity_registry as er
+
+            reg = er.async_get(hass)
+            reg.entries["sensor.keybox_firmware_version"] = er.FakeRegistryEntry(
+                entity_id="sensor.keybox_firmware_version",
+                unique_id="SK4X01abc123_firmware_version",
+                config_entry_id="entry_test",
+            )
+            reg.entries["binary_sensor.keybox_firmware_update_available"] = (
+                er.FakeRegistryEntry(
+                    entity_id="binary_sensor.keybox_firmware_update_available",
+                    unique_id="SK4X01abc123_firmware_update_available",
+                    config_entry_id="entry_test",
+                )
+            )
+            reg.entries["sensor.keybox_battery"] = er.FakeRegistryEntry(
+                entity_id="sensor.keybox_battery",
+                unique_id="SK4X01abc123_battery",
+                config_entry_id="entry_test",
+            )
+
             ok = await async_setup_entry(hass, entry)
             self.assertTrue(ok)
+            self.assertEqual(list(reg.entries.keys()), ["sensor.keybox_battery"])
 
             sensors: list[object] = []
             binary_sensors: list[object] = []
@@ -255,14 +278,13 @@ class TestConfigFlowAndPlatforms(unittest.IsolatedAsyncioTestCase):
             await async_setup_updates(hass, entry, updates.extend)
             await async_setup_buttons(hass, entry, buttons.extend)
 
-            self.assertEqual(len(sensors), 4)  # battery, firmware_version, last_sync, last_bt_sync
-            self.assertEqual(len(binary_sensors), 3)  # battery_low, firmware_update, cloud_online
+            self.assertEqual(len(sensors), 3)  # battery, last_sync, last_bt_sync
+            self.assertEqual(len(binary_sensors), 2)  # battery_low, cloud_online
             self.assertEqual(len(updates), 1)
             self.assertEqual(len(buttons), 1)
 
             by_key = {s.entity_description.key: s for s in sensors}  # type: ignore[attr-defined]
             self.assertEqual(by_key["battery"].native_value, 82)
-            self.assertEqual(by_key["firmware_version"].native_value, "00020006")
 
             upd_ent = updates[0]
             self.assertEqual(upd_ent.installed_version, "00020006")  # type: ignore[attr-defined]
@@ -289,7 +311,6 @@ class TestConfigFlowAndPlatforms(unittest.IsolatedAsyncioTestCase):
                 if b.unique_id.startswith("SK4X01abc123")  # type: ignore[attr-defined]
             }
             self.assertTrue(bs_by_key["battery_low"].is_on)
-            self.assertTrue(bs_by_key["firmware_update_available"].is_on)
 
             self.assertEqual(upd_ent.state, "on")  # type: ignore[attr-defined]
             self.assertIn("Bluetooth", upd_ent.release_summary)  # type: ignore[attr-defined]

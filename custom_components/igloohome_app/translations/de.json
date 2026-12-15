@@ -66,11 +66,8 @@
       "battery": {
         "name": "Batterie"
       },
-      "firmware_version": {
-        "name": "Firmware-Version"
-      },
       "last_sync": {
-        "name": "Letzte Cloud-Synchronisierung"
+        "name": "Letzte Synchronisierung"
       },
       "last_bluetooth_sync": {
         "name": "Letzte Bluetooth-Synchronisierung"
@@ -83,9 +80,6 @@
       "battery_low": {
         "name": "Batterie schwach"
       },
-      "firmware_update_available": {
-        "name": "Firmware-Update verfügbar"
-      },
       "cloud_online": {
         "name": "Cloud-Verbindung"
       }
@@ -97,7 +91,7 @@
     },
     "button": {
       "refresh_cloud": {
-        "name": "Cloud-Daten aktualisieren"
+        "name": "Daten aktualisieren"
       }
     }
   }

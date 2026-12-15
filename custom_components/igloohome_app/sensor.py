@@ -52,20 +52,6 @@ SENSOR_DESCRIPTIONS: tuple[IgloohomeSensorEntityDescription, ...] = (
         },
     ),
     IgloohomeSensorEntityDescription(
-        key="firmware_version",
-        translation_key="firmware_version",
-        icon="mdi:chip",
-        entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda dev: dev.firmware_version,
-        extra_attrs_fn=lambda dev: {
-            "raw_firmware_version": dev.raw_firmware_version,
-            "latest_firmware_version": dev.latest_firmware_version,
-            "firmware_update_available": dev.firmware_update_available,
-            "firmware_uid": dev.firmware_uid,
-            "firmware_size_bytes": dev.firmware_size_bytes,
-        },
-    ),
-    IgloohomeSensorEntityDescription(
         key="last_sync",
         translation_key="last_sync",
         icon="mdi:clock-check-outline",

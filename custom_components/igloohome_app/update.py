@@ -91,7 +91,7 @@ class IgloohomeFirmwareUpdateEntity(IgloohomeEntity, UpdateEntity):
         return (
             f"A newer igloohome firmware package{size_note} is available. "
             "Open the igloohome mobile app near your Lockbox over Bluetooth to install "
-            "the update, then press 'Refresh Cloud Data' in Home Assistant."
+            "the update, then press 'Refresh data' in Home Assistant."
         )
 
     @property
@@ -102,6 +102,7 @@ class IgloohomeFirmwareUpdateEntity(IgloohomeEntity, UpdateEntity):
             return None
         return {
             "bluetooth_device_name": dev.bluetooth_device_name,
+            "raw_firmware_version": dev.raw_firmware_version,
             "firmware_uid": dev.firmware_uid,
             "firmware_size_bytes": dev.firmware_size_bytes,
         }

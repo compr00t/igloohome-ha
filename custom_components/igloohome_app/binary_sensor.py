@@ -42,18 +42,6 @@ BINARY_SENSOR_DESCRIPTIONS: tuple[IgloohomeBinarySensorEntityDescription, ...] =
         },
     ),
     IgloohomeBinarySensorEntityDescription(
-        key="firmware_update_available",
-        translation_key="firmware_update_available",
-        device_class=BinarySensorDeviceClass.UPDATE,
-        entity_category=EntityCategory.DIAGNOSTIC,
-        is_on_fn=lambda dev: dev.firmware_update_available,
-        extra_attrs_fn=lambda dev: {
-            "installed_version": dev.firmware_version,
-            "latest_version": dev.latest_firmware_version,
-            "firmware_uid": dev.firmware_uid,
-        },
-    ),
-    IgloohomeBinarySensorEntityDescription(
         key="cloud_online",
         translation_key="cloud_online",
         device_class=BinarySensorDeviceClass.CONNECTIVITY,

@@ -25,12 +25,10 @@ For each paired igloohome Lockbox (or smart lock), the integration creates a Hom
 | `sensor` | **Battery** | `battery` (`%`) | Last synced battery percentage (`0–100%`) plus `battery_mode` (`full`, `medium`, `low`, `replace`). |
 | `binary_sensor` | **Low battery** | `battery` | Turns `on` when battery drops below igloohome's model-specific low threshold (`< 20%` for Lockbox/Keybox). |
 | `update` | **Firmware** | `firmware` | Native Home Assistant Firmware Update entity showing `installed_version`, `latest_version`, and update availability. |
-| `binary_sensor` | **Firmware update available** | `update` | Diagnostic binary sensor indicating whether a newer firmware update is flagged in the cloud. |
-| `sensor` | **Firmware version** | — | Diagnostic text sensor exposing the installed firmware version string and DFU metadata attributes. |
-| `sensor` | **Last cloud sync** | `timestamp` | Timestamp when the Lockbox last reported telemetry to the igloohome cloud. |
+| `sensor` | **Last sync** | `timestamp` | Timestamp when the Lockbox last reported telemetry to the igloohome cloud. |
 | `sensor` | **Last Bluetooth sync** | `timestamp` | Timestamp of the last Bluetooth sync from the mobile app (created when reported by the device). |
 | `binary_sensor` | **Cloud connectivity** | `connectivity` | Created when the Lockbox is linked to an igloohome Wi-Fi Bridge (`EB1` / `EB2`) or reports online status. |
-| `button` | **Refresh cloud data** | — | Immediately polls the igloohome cloud (useful right after syncing your Lockbox over Bluetooth in the mobile app). |
+| `button` | **Refresh data** | — | Immediately polls the igloohome cloud (useful right after syncing your Lockbox over Bluetooth in the mobile app). |
 
 ---
 
@@ -38,9 +36,9 @@ For each paired igloohome Lockbox (or smart lock), the integration creates a Hom
 
 igloohome Lockboxes operate primarily over **Bluetooth Low Energy (BLE)** to maximize battery life:
 
-1. **Without a Wi-Fi Bridge:** Whenever you unlock or sync your Lockbox near it using the official **igloohome mobile app**, the app uploads the latest **battery percentage** and **firmware version** to your igloohome cloud account. Home Assistant polls this cloud data automatically (every 15 minutes by default), or you can press the **Refresh cloud data** button on the device page in Home Assistant for an immediate update.
+1. **Without a Wi-Fi Bridge:** Whenever you unlock or sync your Lockbox near it using the official **igloohome mobile app**, the app uploads the latest **battery percentage** and **firmware version** to your igloohome cloud account. Home Assistant polls this cloud data automatically (every 15 minutes by default), or you can press the **Refresh data** button on the device page in Home Assistant for an immediate update.
 2. **With an igloohome Wi-Fi Bridge (`EB1` / `EB2`):** Linked Lockboxes sync status updates to the cloud automatically via the Bridge, and Home Assistant picks them up on each polling cycle.
-3. **Installing Firmware Updates:** When Home Assistant alerts you that a firmware update is available (`update.<lockbox>_firmware`), open the igloohome mobile app near your Lockbox over Bluetooth to install the update, then press **Refresh cloud data** in Home Assistant.
+3. **Installing Firmware Updates:** When Home Assistant alerts you that a firmware update is available (`update.<lockbox>_firmware`), open the igloohome mobile app near your Lockbox over Bluetooth to install the update, then press **Refresh data** in Home Assistant.
 
 ---
 
@@ -86,10 +84,9 @@ PYTHONPATH=. python3 -B -m unittest discover -s tests -p "test_*.py" -v
 
 ## Publishing to GitHub for HACS
 
-Run the following Git commands in `/Users/patrick/tools/igloohome-ha` (replace `<YOUR_GITHUB_USERNAME>` with your GitHub handle; also update `codeowners`, `documentation`, and `issue_tracker` in `custom_components/igloohome_app/manifest.json` if desired):
+Run the following Git commands in your repository folder (replace `<YOUR_GITHUB_USERNAME>` with your GitHub handle; also update `codeowners`, `documentation`, and `issue_tracker` in `custom_components/igloohome_app/manifest.json` if desired):
 
 ```bash
-cd /Users/patrick/tools/igloohome-ha
 git init -b main
 git add .
 git commit -m "Initial release of igloohome (Mobile App) HACS integration"
